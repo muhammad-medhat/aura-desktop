@@ -17,7 +17,9 @@ const ar: typeof en = {
 
   expandSidebar: 'توسيع القائمة الجانبية',
   collapseSidebar: 'طي القائمة الجانبية',
-  switchLanguage: 'تغيير اللغة'
+  switchLanguage: 'تغيير اللغة',
+  switchToDark: 'التبديل إلى الوضع الداكن',
+  switchToLight: 'التبديل إلى الوضع الفاتح'
 }
 
 export default ar

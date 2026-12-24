@@ -15,7 +15,9 @@ const en = {
 
   expandSidebar: 'Expand sidebar',
   collapseSidebar: 'Collapse sidebar',
-  switchLanguage: 'Switch language'
+  switchLanguage: 'Switch language',
+  switchToDark: 'Switch to dark mode',
+  switchToLight: 'Switch to light mode'
 }
 
 export default en
