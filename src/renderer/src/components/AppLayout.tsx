@@ -1,0 +1,43 @@
+import { useState, useEffect } from 'react'
+import type { ReactNode } from 'react'
+import Sidebar, { navigationItems } from './Sidebar'
+import type { PageId } from './Sidebar'
+import Header from './Header'
+
+interface AppLayoutProps {
+  activePage: PageId
+  onNavigate: (page: PageId) => void
+  children: ReactNode
+}
+
+export default function AppLayout({
+  activePage,
+  onNavigate,
+  children
+}: AppLayoutProps): React.JSX.Element {
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('sidebarCollapsed') === 'true'
+  })
+
+  useEffect(() => {
+    localStorage.setItem('sidebarCollapsed', String(isCollapsed))
+  }, [isCollapsed])
+
+  const toggleSidebar = (): void => {
+    setIsCollapsed((previous) => !previous)
+  }
+
+  const title = navigationItems.find((item) => item.id === activePage)?.label ?? ''
+
+  return (
+    <div className={`app-layout ${isCollapsed ? 'collapsed' : ''}`}>
+      <Sidebar activePage={activePage} onNavigate={onNavigate} isCollapsed={isCollapsed} />
+
+      <div className="app-main">
+        <Header title={title} isCollapsed={isCollapsed} onToggleSidebar={toggleSidebar} />
+
+        <main className="app-content">{children}</main>
+      </div>
+    </div>
+  )
+}
