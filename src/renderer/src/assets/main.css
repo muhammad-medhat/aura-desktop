@@ -279,3 +279,63 @@ button {
     transition: none;
   }
 }
+/* --------------------------------------------------- */
+/* Header actions */
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+/* Language switcher */
+
+.language-switcher {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--primary);
+  font-size: 14px;
+  font-weight: 500;
+  transition: background-color 0.2s;
+}
+
+.language-switcher:hover {
+  background-color: #e8f3ef;
+}
+
+.language-switcher:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Arabic typography */
+
+html[lang='ar'] body {
+  font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
+  line-height: 1.7;
+}
+
+html[lang='ar'] .sidebar-nav button {
+  font-size: 16px;
+}
+
+html[lang='ar'] .sidebar-brand span {
+  font-size: 14px;
+}
+
+/* Bidirectional layout */
+
+.sidebar-nav button {
+  text-align: start;
+}
+
+.sidebar-footer {
+  direction: ltr;
+  text-align: center;
+}

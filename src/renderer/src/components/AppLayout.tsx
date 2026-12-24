@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import type { ReactNode } from 'react'
-import Sidebar, { navigationItems } from './Sidebar'
+import Sidebar from './Sidebar'
+import { useLanguage } from '../contexts/LanguageContext'
 import type { PageId } from './Sidebar'
 import Header from './Header'
 
@@ -27,8 +28,9 @@ export default function AppLayout({
     setIsCollapsed((previous) => !previous)
   }
 
-  const title = navigationItems.find((item) => item.id === activePage)?.label ?? ''
+  const { t } = useLanguage()
 
+  const title = t(activePage)
   return (
     <div className={`app-layout ${isCollapsed ? 'collapsed' : ''}`}>
       <Sidebar activePage={activePage} onNavigate={onNavigate} isCollapsed={isCollapsed} />

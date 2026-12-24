@@ -1,22 +1,18 @@
 import { useState } from 'react'
 import AppLayout from './components/AppLayout'
-import { navigationItems } from './components/Sidebar'
 import type { PageId } from './components/Sidebar'
+import { useLanguage } from './contexts/LanguageContext'
 
 function App(): React.JSX.Element {
   const [activePage, setActivePage] = useState<PageId>('dashboard')
 
-  const pageTitle = navigationItems.find((item) => item.id === activePage)?.label
+  const { t } = useLanguage()
 
   return (
     <AppLayout activePage={activePage} onNavigate={setActivePage}>
-      <h1>{pageTitle}</h1>
+      <h1>{t(activePage)}</h1>
 
-      {activePage === 'dashboard' ? (
-        <p>Welcome to Aura POS</p>
-      ) : (
-        <p>This module is under development.</p>
-      )}
+      {activePage === 'dashboard' ? <p>{t('welcome')}</p> : <p>{t('underDevelopment')}</p>}
     </AppLayout>
   )
 }

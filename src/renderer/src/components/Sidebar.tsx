@@ -9,42 +9,16 @@ import {
   Store
 } from 'lucide-react'
 
+import { useLanguage } from '../contexts/LanguageContext'
+
 export const navigationItems = [
-  {
-    id: 'dashboard',
-    label: 'Dashboard',
-    icon: LayoutDashboard
-  },
-  {
-    id: 'pos',
-    label: 'Point of Sale',
-    icon: ShoppingCart
-  },
-  {
-    id: 'products',
-    label: 'Products',
-    icon: Package
-  },
-  {
-    id: 'inventory',
-    label: 'Inventory',
-    icon: Warehouse
-  },
-  {
-    id: 'invoices',
-    label: 'Invoices',
-    icon: Receipt
-  },
-  {
-    id: 'reports',
-    label: 'Reports',
-    icon: ChartColumn
-  },
-  {
-    id: 'settings',
-    label: 'Settings',
-    icon: Settings
-  }
+  { id: 'dashboard', icon: LayoutDashboard },
+  { id: 'pos', icon: ShoppingCart },
+  { id: 'products', icon: Package },
+  { id: 'inventory', icon: Warehouse },
+  { id: 'invoices', icon: Receipt },
+  { id: 'reports', icon: ChartColumn },
+  { id: 'settings', icon: Settings }
 ] as const
 
 export type PageId = (typeof navigationItems)[number]['id']
@@ -60,6 +34,8 @@ export default function Sidebar({
   onNavigate,
   isCollapsed
 }: SidebarProps): React.JSX.Element {
+  const { t } = useLanguage()
+
   return (
     <aside id="app-sidebar" className="sidebar">
       <div className="sidebar-brand">
@@ -67,9 +43,10 @@ export default function Sidebar({
 
         <div>
           <h2>Aura POS</h2>
-          <span>Retail Management</span>
+          <span>{t('retailManagement')}</span>
         </div>
       </div>
+
       <nav className="sidebar-nav">
         {navigationItems.map((item) => {
           const Icon = item.icon
@@ -79,17 +56,18 @@ export default function Sidebar({
               key={item.id}
               className={activePage === item.id ? 'active' : ''}
               aria-current={activePage === item.id ? 'page' : undefined}
-              aria-label={item.label}
-              title={isCollapsed ? item.label : undefined}
+              aria-label={t(item.id)}
+              title={isCollapsed ? t(item.id) : undefined}
               onClick={() => onNavigate(item.id)}
             >
               <Icon size={20} strokeWidth={1.8} aria-hidden="true" />
 
-              <span>{item.label}</span>
+              <span>{t(item.id)}</span>
             </button>
           )
         })}
       </nav>
+
       <div className="sidebar-footer">Aura POS v1.0.0</div>
     </aside>
   )
