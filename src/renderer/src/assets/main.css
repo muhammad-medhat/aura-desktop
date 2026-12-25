@@ -1,37 +1,57 @@
 @import './themes.css';
 
+/* ========================================
+   Global variables
+======================================== */
+
 :root {
-  /* --primary: #17483f;
-  --primary-light: #296153;
-  --background: #f5f7fa;
-  --surface: #ffffff;
-  --text: #1f2937;
-  --text-muted: #64748b;
-  --border: #e5e7eb; */
   --sidebar-width: 230px;
+  --sidebar-collapsed-width: 72px;
+  --sidebar-transition: 0.25s ease;
+  --transition: 0.2s ease;
+  --header-height: 70px;
 }
 
-* {
+/* ========================================
+   Global styles
+======================================== */
+
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
 body {
   margin: 0;
   font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
-  background: var(--background);
+  background-color: var(--background);
   color: var(--text);
 }
 
-button {
+button,
+input,
+select,
+textarea {
   font: inherit;
+}
+
+button {
   cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 #root {
   height: 100vh;
 }
 
-/* Application layout */
+/* ========================================
+   Application layout
+======================================== */
 
 .app-layout {
   display: flex;
@@ -44,133 +64,90 @@ button {
   flex-direction: column;
   flex: 1;
   min-width: 0;
+  min-height: 0;
 }
 
-/* Sidebar */
+/* ========================================
+   Sidebar
+======================================== */
 
 .sidebar {
   display: flex;
   flex-direction: column;
-  width: var(--sidebar-width);
   flex-shrink: 0;
-  background: var(--sidebar-bg);
-  color: white;
+  width: var(--sidebar-width);
   padding: 20px 15px;
+  overflow: hidden;
+  background-color: var(--sidebar-bg);
+  color: #ffffff;
+  transition:
+    width var(--sidebar-transition),
+    padding var(--sidebar-transition),
+    background-color var(--transition);
 }
 
+/* Sidebar brand */
+
 .sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   padding: 10px;
   margin-bottom: 25px;
+  white-space: nowrap;
+}
+
+.sidebar-brand > svg {
+  flex-shrink: 0;
+  color: var(--sidebar-accent);
 }
 
 .sidebar-brand h2 {
   margin: 0 0 5px;
   font-size: 26px;
+  line-height: 1.2;
 }
 
 .sidebar-brand span {
   font-size: 13px;
-  color: #b8d4ca;
+  color: var(--sidebar-muted);
 }
+
+/* Sidebar navigation */
 
 .sidebar-nav {
   display: flex;
   flex-direction: column;
   gap: 6px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .sidebar-nav button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   width: 100%;
   padding: 13px 15px;
-  border: 0;
+  border: none;
   border-radius: 8px;
-  background: transparent;
-  color: #d5e7df;
+  background-color: transparent;
+  color: var(--sidebar-text);
   text-align: start;
-  transition: background 0.2s;
-}
-
-.sidebar-nav button:hover,
-.sidebar-nav button.active {
-  background: var(--primary-light);
-  color: white;
-}
-
-.sidebar-nav button:focus-visible {
-  outline: 2px solid white;
-  outline-offset: -2px;
-}
-
-.sidebar-footer {
-  margin-top: auto;
-  padding: 15px 10px;
-  font-size: 12px;
-  color: #b8d4ca;
-  border-top: 1px solid #396259;
-}
-
-/* Header */
-
-.app-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 65px;
-  padding: 15px 25px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-
-.app-header h2 {
-  font-size: 18px;
-  margin: 0;
-}
-
-.header-user {
-  color: var(--text-muted);
-  font-size: 14px;
-}
-
-/* Main content */
-
-.app-content {
-  flex: 1;
-  overflow: auto;
-  padding: 25px;
-}
-
-.app-content h1 {
-  margin: 0 0 10px;
-  color: var(--primary);
-  font-size: 28px;
-}
-
-.app-content p {
-  color: var(--text-muted);
-}
-/* ------------------- */
-/* Sidebar icons */
-
-.sidebar-brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.sidebar-brand > svg {
-  flex-shrink: 0;
-  color: #a7f3d0;
-}
-
-.sidebar-nav button {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  white-space: nowrap;
+  transition:
+    background-color var(--transition),
+    color var(--transition);
 }
 
 .sidebar-nav button svg {
   flex-shrink: 0;
+}
+
+.sidebar-nav button:hover,
+.sidebar-nav button.active {
+  background-color: var(--sidebar-active);
+  color: #ffffff;
 }
 
 .sidebar-nav button.active {
@@ -178,44 +155,30 @@ button {
 }
 
 .sidebar-nav button.active svg {
-  color: #a7f3d0;
+  color: var(--sidebar-accent);
 }
 
-/* Header user icon */
-
-.header-user {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.sidebar-nav button:focus-visible {
+  outline: 2px solid var(--sidebar-accent);
+  outline-offset: -2px;
 }
 
-.header-user svg {
-  color: var(--primary);
-}
-/* ------------------------ */
-/* Collapsible sidebar */
+/* Sidebar footer */
 
-:root {
-  --sidebar-collapsed-width: 72px;
-  --sidebar-transition: 0.25s ease;
-}
-
-.sidebar {
-  overflow: hidden;
-  transition:
-    width var(--sidebar-transition),
-    padding var(--sidebar-transition);
-}
-
-.sidebar-brand,
-.sidebar-nav button,
 .sidebar-footer {
+  margin-top: auto;
+  padding: 15px 10px;
+  border-top: 1px solid var(--sidebar-border);
+  color: var(--sidebar-muted);
+  font-size: 12px;
   white-space: nowrap;
+  direction: ltr;
+  text-align: center;
 }
 
-.sidebar-nav {
-  overflow-x: hidden;
-}
+/* ========================================
+   Collapsed sidebar
+======================================== */
 
 .app-layout.collapsed .sidebar {
   width: var(--sidebar-collapsed-width);
@@ -238,7 +201,28 @@ button {
   padding-inline: 0;
 }
 
-/* Header toggle button */
+/* ========================================
+   Application header
+======================================== */
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 15px;
+  min-height: var(--header-height);
+  padding: 15px 25px;
+  background-color: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.app-header h2 {
+  margin: 0;
+  font-size: 18px;
+  color: var(--text);
+}
 
 .header-start {
   display: flex;
@@ -246,77 +230,116 @@ button {
   gap: 15px;
 }
 
-.sidebar-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  padding: 0;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  transition:
-    background-color 0.2s,
-    color 0.2s;
-}
-
-.sidebar-toggle:hover {
-  background-color: #e8f3ef;
-  color: var(--primary);
-}
-
-.sidebar-toggle:focus-visible {
-  outline: 2px solid var(--primary);
-  outline-offset: 2px;
-}
-
-/* Respect accessibility preferences */
-
-@media (prefers-reduced-motion: reduce) {
-  .sidebar,
-  .sidebar-toggle {
-    transition: none;
-  }
-}
-/* --------------------------------------------------- */
-/* Header actions */
-
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 16px;
 }
 
-/* Language switcher */
+/* ========================================
+   Header buttons
+======================================== */
 
+.sidebar-toggle,
+.theme-switcher,
 .language-switcher {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+  min-height: 40px;
+  border-radius: 8px;
+  color: var(--primary);
+  transition:
+    background-color var(--transition),
+    color var(--transition),
+    border-color var(--transition);
+}
+
+.sidebar-toggle,
+.theme-switcher {
+  width: 40px;
+  padding: 0;
+}
+
+.sidebar-toggle {
+  border: none;
+  background-color: transparent;
+  color: var(--text-muted);
+}
+
+.theme-switcher,
+.language-switcher {
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+}
+
+.language-switcher {
   gap: 8px;
   padding: 8px 14px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--primary);
   font-size: 14px;
   font-weight: 500;
-  transition: background-color 0.2s;
 }
 
+.sidebar-toggle:hover,
+.theme-switcher:hover,
 .language-switcher:hover {
-  background-color: #e8f3ef;
+  background-color: var(--primary-hover);
+  color: var(--primary);
 }
 
+.sidebar-toggle:focus-visible,
+.theme-switcher:focus-visible,
 .language-switcher:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
 
-/* Arabic typography */
+/* ========================================
+   Header user information
+======================================== */
+
+.header-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-inline-start: 16px;
+  border-inline-start: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 14px;
+  white-space: nowrap;
+}
+
+.header-user svg {
+  color: var(--primary);
+}
+
+/* ========================================
+   Main content
+======================================== */
+
+.app-content {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: 25px;
+  background-color: var(--background);
+}
+
+.app-content h1 {
+  margin: 0 0 10px;
+  color: var(--primary);
+  font-size: 28px;
+}
+
+.app-content p {
+  color: var(--text-muted);
+}
+
+/* ========================================
+   Arabic typography
+======================================== */
 
 html[lang='ar'] body {
   font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
@@ -331,62 +354,33 @@ html[lang='ar'] .sidebar-brand span {
   font-size: 14px;
 }
 
-/* Bidirectional layout */
-
-.sidebar-nav button {
-  text-align: start;
+html[lang='ar'] .app-header h2 {
+  font-size: 20px;
 }
 
-.sidebar-footer {
-  direction: ltr;
-  text-align: center;
-}
-/* ------------------------ */
-/* Theme switcher */
-
-.theme-switcher {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--primary);
-  cursor: pointer;
-  transition:
-    background-color 0.2s,
-    color 0.2s;
-}
-
-.theme-switcher:hover {
-  background-color: var(--primary-hover);
-}
-
-.theme-switcher:focus-visible {
-  outline: 2px solid var(--primary);
-  outline-offset: 2px;
-}
-
-/* Theme transitions */
+/* ========================================
+   Theme transitions
+======================================== */
 
 body,
 .app-header,
-.app-content {
+.app-content,
+.header-user {
   transition:
-    background-color 0.2s ease,
-    color 0.2s ease,
-    border-color 0.2s ease;
+    background-color var(--transition),
+    color var(--transition),
+    border-color var(--transition);
 }
 
+/* ========================================
+   Accessibility
+======================================== */
+
 @media (prefers-reduced-motion: reduce) {
-  body,
-  .app-header,
-  .app-content,
-  .theme-switcher,
-  .language-switcher {
-    transition: none;
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
   }
 }
