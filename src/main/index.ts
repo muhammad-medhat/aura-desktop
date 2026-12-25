@@ -1,8 +1,10 @@
-import { app, shell, BrowserWindow, ipcMain } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
-import icon from '../../resources/icon.png?asset'
 
+import icon from '../../resources/icon.png?asset'
+import { initializeDatabase, closeDatabase } from './database/connection'
+import { runMigrations } from './database/migrate'
 function createWindow(): void {
   // Create the browser window.
   const mainWindow = new BrowserWindow({
@@ -45,6 +47,22 @@ function createWindow(): void {
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 app.whenReady().then(() => {
+  // Initialize the application database.
+  try {
+    const db = initializeDatabase()
+
+    runMigrations(db)
+  } catch (error) {
+    console.error('Database initialization failed:', error)
+
+    dialog.showErrorBox(
+      'Database Error',
+      'Unable to initialize or upgrade the application database.'
+    )
+
+    app.quit()
+    return
+  }
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.electron')
 
@@ -74,6 +92,10 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
     app.quit()
   }
+})
+// Close the database before the application exits.
+app.on('will-quit', () => {
+  closeDatabase()
 })
 
 // In this file you can include the rest of your app's specific main process
