@@ -5,6 +5,7 @@ import { productsVariantsMigration } from './migrations/004-products-variants'
 import { stockMovementsMigration } from './migrations/005-stock-movements'
 import { salesMigration } from './migrations/006-sales'
 import { purchasesMigration } from './migrations/007-purchases'
+import { expensesMigration } from './migrations/008-expenses'
 
 interface Migration {
   version: number
@@ -30,7 +31,8 @@ const migrations: readonly Migration[] = [
   productsVariantsMigration,
   stockMovementsMigration,
   salesMigration,
-  purchasesMigration
+  purchasesMigration,
+  expensesMigration
 ]
 
 export function runMigrations(db: DatabaseSync): void {

@@ -11,6 +11,7 @@ import {
 
 import { useLanguage } from '../contexts/LanguageContext'
 import { useTheme } from '../contexts/ThemeContext'
+import EditionBadge from './EditionBadge'
 
 interface HeaderProps {
   title: string
@@ -46,6 +47,7 @@ export default function Header({
         </button>
 
         <h2>{title}</h2>
+        <EditionBadge />
       </div>
 
       <div className="header-actions">
