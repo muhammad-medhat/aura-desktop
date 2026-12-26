@@ -1,0 +1,62 @@
+.store-step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  color: var(--setup-text);
+  text-align: start;
+}
+
+.store-step__names {
+  min-inline-size: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.store-step__names legend {
+  padding: 0;
+  margin-block-end: 10px;
+  color: var(--setup-muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.store-step__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.store-step__error {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-block-start: 8px;
+  font-size: 0.875rem;
+  color: #b42337;
+}
+
+.store-step__error svg { flex: none; }
+.setup-layout[data-mode='dark'] .store-step__error { color: #ffa1aa; }
+
+.store-step__currency {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  font: inherit;
+  color: var(--setup-text);
+  background: var(--setup-surface);
+  border: 0;
+  padding-block: 6px;
+  cursor: pointer;
+  text-align: start;
+}
+
+/* The shared control draws a focus ring around the select and its icon. */
+.store-step__currency:focus { outline: none; }
+.store-step__currency:disabled { cursor: not-allowed; }
+
+@media (max-height: 680px) {
+  .store-step { gap: 13px; }
+}

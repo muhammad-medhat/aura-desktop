@@ -1,0 +1,115 @@
+.setup-complete {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  color: var(--setup-text);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.setup-complete__badge {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  width: 54px;
+  height: 54px;
+  margin: 6px;
+  border-radius: 50%;
+  background: var(--setup-accent);
+  color: var(--setup-surface);
+  box-shadow: 0 0 0 7px color-mix(in srgb, var(--setup-accent) 12%, transparent);
+}
+
+.setup-complete__summary {
+  margin: 0;
+  border: 1px solid var(--setup-line);
+  border-radius: 16px;
+  background: var(--setup-surface);
+}
+
+.setup-complete__row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+}
+
+.setup-complete__row + .setup-complete__row {
+  border-block-start: 1px solid var(--setup-line);
+}
+
+.setup-complete__row dt,
+.setup-complete__hint {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--setup-muted);
+  font-size: 0.92rem;
+}
+
+.setup-complete svg {
+  flex: none;
+}
+
+.setup-complete__row svg,
+.setup-complete__hint svg {
+  color: var(--setup-accent);
+}
+
+.setup-complete__row dd {
+  margin: 0;
+  font-weight: 600;
+  text-align: end;
+}
+
+.setup-complete__row small {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--setup-muted);
+}
+
+.setup-complete__code {
+  display: inline-block;
+  padding: 2px 7px;
+  background: var(--setup-bg);
+  border-radius: 6px;
+  color: var(--setup-accent);
+  font-size: 0.8rem;
+}
+
+.setup-complete__username {
+  user-select: text;
+  white-space: pre-wrap;
+}
+
+.setup-complete__hint {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--setup-bg);
+  align-items: flex-start;
+}
+
+.setup-complete__hint svg { margin-block-start: 2px; }
+
+@media (max-height: 680px) {
+  .setup-complete { gap: 12px; }
+  .setup-complete__badge { width: 42px; height: 42px; }
+  .setup-complete__row { padding-block: 9px; }
+}
+
+@media (max-width: 540px) {
+  .setup-complete__row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .setup-complete__row dd { text-align: start; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .setup-complete__badge { animation: setup-complete-in 240ms ease-out; }
+}
+
+@keyframes setup-complete-in {
+  from { opacity: 0; transform: scale(0.85); }
+  to { opacity: 1; transform: scale(1); }
+}

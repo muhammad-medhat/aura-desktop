@@ -1,5 +1,5 @@
 import type { SetupInput, SetupResult, SetupState } from '../shared/setup'
-import type { createAdminRepository } from './database/adminRepository.bbb'
+import type { createAdminRepository } from './database/adminRepository'
 
 type Admins = Pick<ReturnType<typeof createAdminRepository>, 'createFirstAdmin'>
 const currencies: readonly SetupInput['currency'][] = ['EGP', 'SAR', 'AED', 'USD', 'EUR', 'GBP']

@@ -6,5 +6,8 @@ out
 *.log*
 
 *bbb*
+*.bak
 *.zip
 Aura-POS-*
+chatgpt
+powershell.md

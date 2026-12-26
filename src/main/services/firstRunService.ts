@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { createAdminRepository } from '../database/adminRepository.bbb'
+import type { createAdminRepository } from '../database/adminRepository.ts'
 
 type SetupCheck = Pick<ReturnType<typeof createAdminRepository>, 'canInitialize'>
 

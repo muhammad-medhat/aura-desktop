@@ -1,0 +1,125 @@
+.setup-welcome {
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  color: var(--setup-text);
+  text-align: start;
+}
+
+.setup-welcome__legend {
+  padding: 0;
+  margin-block-end: 14px;
+  color: inherit;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.setup-welcome__legend > span {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.setup-welcome__legend svg { color: var(--setup-accent); }
+
+.setup-welcome__choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 14px;
+}
+
+.setup-welcome__choice {
+  position: relative;
+  display: grid;
+  cursor: pointer;
+  min-width: 0;
+}
+
+/* Preserve native radio keyboard behavior and expose the label to screen readers. */
+.setup-welcome__radio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  margin: 0;
+}
+
+.setup-welcome__card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: clamp(124px, 22vh, 174px);
+  padding: 20px;
+  background: var(--setup-surface);
+  border: 1px solid var(--setup-line);
+  border-radius: 16px;
+  font-size: 1.1rem;
+  line-height: 1.4;
+}
+
+.setup-welcome__sample {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  background: var(--setup-bg);
+  color: var(--setup-muted);
+  font-size: 1.55rem;
+  font-weight: 600;
+}
+
+.setup-welcome__check {
+  position: absolute;
+  inset-block-start: 13px;
+  inset-inline-end: 13px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--setup-muted);
+  border-radius: 50%;
+  width: 21px;
+  height: 21px;
+}
+
+.setup-welcome__check svg { visibility: hidden; }
+.setup-welcome__choice:hover .setup-welcome__card { border-color: var(--setup-accent); }
+
+.setup-welcome__radio:checked + .setup-welcome__card {
+  color: var(--setup-accent);
+  border-color: var(--setup-accent);
+  box-shadow: inset 0 0 0 1px var(--setup-accent);
+  background: color-mix(in srgb, var(--setup-accent) 7%, var(--setup-surface));
+}
+
+.setup-welcome__radio:checked + .setup-welcome__card .setup-welcome__sample,
+.setup-welcome__radio:checked + .setup-welcome__card .setup-welcome__check {
+  background: var(--setup-accent);
+  color: var(--setup-surface);
+  border-color: var(--setup-accent);
+}
+
+.setup-welcome__radio:checked + .setup-welcome__card .setup-welcome__check svg {
+  visibility: visible;
+}
+
+.setup-welcome__radio:focus-visible + .setup-welcome__card {
+  outline: 2px solid var(--setup-accent);
+  outline-offset: 4px;
+}
+
+.setup-welcome__hint {
+  margin: 14px 0 0;
+  color: var(--setup-muted);
+  font-size: 0.9rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .setup-welcome__card, .setup-welcome__sample {
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+}
