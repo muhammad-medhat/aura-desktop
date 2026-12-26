@@ -6,3 +6,5 @@ out
 *.log*
 
 *bbb*
+*.zip
+Aura-POS-*

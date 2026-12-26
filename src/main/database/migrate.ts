@@ -6,6 +6,10 @@ import { stockMovementsMigration } from './migrations/005-stock-movements'
 import { salesMigration } from './migrations/006-sales'
 import { purchasesMigration } from './migrations/007-purchases'
 import { expensesMigration } from './migrations/008-expenses'
+import { defaultRolesMigration } from './migrations/009-default-roles'
+import { defaultUnitsMigration } from './migrations/010-default-units'
+import { defaultSettingsMigration } from './migrations/011-default-settings'
+import { defaultExpenseCategoriesMigration } from './migrations/012-default-expense-categories'
 
 interface Migration {
   version: number
@@ -32,7 +36,11 @@ const migrations: readonly Migration[] = [
   stockMovementsMigration,
   salesMigration,
   purchasesMigration,
-  expensesMigration
+  expensesMigration,
+  defaultRolesMigration,
+  defaultUnitsMigration,
+  defaultSettingsMigration,
+  defaultExpenseCategoriesMigration
 ]
 
 export function runMigrations(db: DatabaseSync): void {
