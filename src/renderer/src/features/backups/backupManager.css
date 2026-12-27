@@ -1,0 +1,16 @@
+.aura-bm { max-width: 760px; margin: 1rem auto; padding: 1.25rem; border: 1px solid #8193a666; border-radius: 16px; text-align: start; overflow-wrap: anywhere; }
+.aura-bm h2 { margin: 0 0 1rem; }
+.aura-bm form, .aura-bm label { display: grid; gap: .5rem; }
+.aura-bm form { max-width: 28rem; gap: 1rem; }
+.aura-bm input, .aura-bm button { font: inherit; padding: .65rem .9rem; border-radius: 8px; border: 1px solid #8193a688; background: transparent; color: inherit; }
+.aura-bm input { width: 100%; box-sizing: border-box; }
+.aura-bm button { cursor: pointer; }
+.aura-bm button:focus-visible, .aura-bm input:focus-visible { outline: 3px solid #20b9ae; outline-offset: 2px; }
+.aura-bm button:disabled { opacity: .65; cursor: progress; }
+.aura-bm button[type=submit], .aura-bm-actions button:first-child { background: #087568; color: white; border-color: transparent; }
+.aura-bm-actions, .aura-bm li { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
+.aura-bm ul { padding: 0; max-height: 320px; overflow: auto; }
+.aura-bm li { padding-block: .65rem; border-bottom: 1px solid #8193a655; justify-content: space-between; }
+.aura-bm-warning { margin-block: 1rem; padding: 1rem; border: 1px solid #d38e36; border-radius: 10px; }
+.aura-bm-warning button:last-child { margin-inline-start: .5rem; background: #a13326; color: white; }
+.aura-bm [role=status] { margin-block-start: .75rem; }

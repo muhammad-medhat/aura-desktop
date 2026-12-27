@@ -90,3 +90,4 @@ export function runMigrations(db: DatabaseSync): void {
     throw error
   }
 }
+export { migrations as backupMigrations }

@@ -2,6 +2,7 @@ import { contextBridge } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import './editionBridge'
 import './setupBridge'
+import './backupBridge'
 
 // Custom APIs for renderer
 const api = {}
