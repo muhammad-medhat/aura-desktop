@@ -9,6 +9,7 @@ import { runMigrations } from './database/migrate'
 import { registerEditionIpc } from './editionIpc'
 import { registerSetupIpc } from './setupIpc'
 import { allowedPage } from './setupHandlers'
+import { createBackupPaths } from './backup/backupPaths'
 
 function createWindow(db: DatabaseSync): void {
   const mainWindow = new BrowserWindow({
@@ -62,6 +63,22 @@ function createWindow(db: DatabaseSync): void {
 
 app.whenReady().then(() => {
   registerEditionIpc()
+
+  // Initialize backup and recovery directories.
+  try {
+    const backupPaths = createBackupPaths(app.getPath('userData'))
+
+    backupPaths.ensureDirectories()
+
+    console.log('Backup storage initialized successfully')
+    console.log('Manual backups:', backupPaths.directories.manual)
+    console.log('Automatic backups:', backupPaths.directories.automatic)
+    console.log('Safety backups:', backupPaths.directories.safety)
+    console.log('Upgrade backups:', backupPaths.directories.upgrade)
+    console.log('Recovery staging:', backupPaths.staging)
+  } catch (error) {
+    console.warn('Backup storage initialization failed:', error)
+  }
 
   // Share one migrated connection across the initial window and later reopenings.
   let db: DatabaseSync
