@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, accessSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-const tests = ['backup-paths','backup-service','backup-validation','backup-history','backup-retention',
+const tests = ['schema-version','migration-history','sales-integrity','preload','sandbox','backup-paths','backup-service','backup-validation','backup-validation-recovery','backup-history','backup-retention',
   'backup-restore','startup-recovery','backup-scheduler','pre-upgrade','backup-ipc','backup-e2e']
   .map(name=>'tests/aura-'+name+'.test.mjs')
 tests.forEach(file=>accessSync(file))
