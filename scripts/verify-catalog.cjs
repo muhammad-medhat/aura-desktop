@@ -1,4 +1,4 @@
-// Step 6.3.4. Run with Node from a checkout with the project dependencies installed.
+// Step 6.4.7. Run with Node from a checkout with the project dependencies installed.
 const { spawnSync } = require('node:child_process')
 const { accessSync, readdirSync } = require('node:fs')
 const path = require('node:path')
@@ -16,7 +16,7 @@ function run(label, program, args) {
 }
 
 const required = [
-  'aura-category-repository', 'aura-unit-repository', 'aura-catalog-service',
+  'aura-product-repository', 'aura-category-repository', 'aura-unit-repository', 'aura-catalog-service',
   'aura-catalog-integration', 'aura-permissions', 'aura-session-manager'
 ].map(name => name + '.test.mjs')
 for (const file of [...required, 'catalog-worker.mjs', 'tsconfig.catalog-contracts.json']) {
@@ -34,4 +34,4 @@ for (const part of ['catalog', 'auth', 'backup']) {
 }
 run('Integration and regression tests', process.execPath,
   ['--test', '--test-concurrency=3', ...tests])
-console.log('PASS Step 6.3.4 catalog integration and regression checks.')
+console.log('PASS Step 6.4.7 catalog integration and regression checks.')

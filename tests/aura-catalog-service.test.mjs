@@ -234,3 +234,158 @@ test('absolute session expiry denies reads and writes without waiting for a time
     clock.mock.restore()
   }
 })
+
+function product(db) {
+  const unitId = db.prepare("SELECT id FROM units WHERE code='pcs'").get().id
+  const variant = {
+    nameAr: 'ذهبي', nameEn: 'Gold', unitId, costMinor: 750, priceMinor: 1250,
+    lowStockThresholdScaled: 1, sku: 'BR-A', barcode: '00019', openingQuantityScaled: 3
+  }
+  return { mode: 'create', values: {
+    nameAr: 'سوار', nameEn: 'Bracelet', categoryId: null, kind: 'variable',
+    variants: [variant, { ...variant, nameAr: null, nameEn: 'Silver', sku: 'BR-B',
+      barcode: null, openingQuantityScaled: 0 }]
+  }}
+}
+const scan = { mode: 'barcode', barcode: '00019' }
+function denyManagement(s) {
+  error(s.listProducts())
+  error(s.getProduct(1))
+  error(s.getVariant(1))
+  error(s.getInventoryBalance(1))
+  error(s.saveProduct(null))
+  error(s.setProductActive({ id: 1, active: false }))
+  error(s.setVariantActive({ id: 1, active: false }))
+}
+for (const edition of ['standard','pro']) {
+  test(edition + ' management, session actor, stale edit and activation', async t => {
+    const { db, service: s, login } = fixture(t,edition)
+    const state = await login('manager')
+    const draft = product(db)
+    const p = ok(s.saveProduct(draft))
+    assert.equal(db.prepare('SELECT user_id FROM stock_movements').get().user_id,state.user.id)
+    assert.deepEqual(ok(s.getProduct(p.id)),p)
+    assert.equal(ok(s.listProducts({ categoryId:null,search:'BR-B' })).items.length,1)
+    const [a,b] = p.variants
+    assert.equal(ok(s.getVariant(a.id)).costMinor,750)
+    assert.equal(ok(s.getInventoryBalance(a.id)).quantityScaled,3)
+    const variants = p.variants.map(({ id,nameAr,nameEn,sku,barcode,costMinor,lowStockThresholdScaled }) =>
+      ({ id,nameAr,nameEn,sku,barcode,costMinor,lowStockThresholdScaled,priceMinor:1300 }))
+    const edit = { mode:'edit',expected:p,values:{ ...draft.values,variants } }
+    ok(s.saveProduct(edit))
+    error(s.saveProduct(edit),'STALE_RECORD')
+    assert.equal(ok(s.lookup(scan)).items[0].priceMinor,1300)
+    error(s.setProductActive({id:p.id,active:false}),'NONZERO_STOCK')
+    ok(s.setVariantActive({id:b.id,active:false}))
+    assert.equal(ok(s.lookup({mode:'sku',sku:b.sku})).items.length,0)
+    ok(s.setVariantActive({id:b.id,active:true}))
+  })
+  test(edition + ' cashier receives public fields only and literal paginated matches', async t => {
+    const { db, service:s, login,auth } = fixture(t,edition)
+    await login('admin')
+    const p = ok(s.saveProduct(product(db)))
+    await auth.logout()
+    await login('cashier')
+    denyManagement(s)
+    const item = ok(s.lookup(scan)).items[0]
+    assert.deepEqual(item,{
+      variantId:p.variants[0].id,productName:{nameAr:'سوار',nameEn:'Bracelet'},
+      variantName:{nameAr:'ذهبي',nameEn:'Gold'},sku:'BR-A',barcode:'00019',priceMinor:1250,
+      unit:{code:'pcs',nameAr:'قطعة',nameEn:'Piece',decimalPlaces:0},available:true
+    })
+    assert.deepEqual(ok(s.lookup({mode:'sku',sku:'br-a'})).items,[item])
+    assert.deepEqual(ok(s.lookup({mode:'search',search:'سوار',limit:1})),{items:[item],more:true})
+    const last = ok(s.lookup({mode:'search',search:'BRACE',offset:1,limit:1}))
+    assert.equal(last.more,false)
+    assert.equal(last.items[0].available,false)
+    for (const search of ['%', '_', "' OR 1=1 --"]) {
+      assert.deepEqual(ok(s.lookup({mode:'search',search})),{items:[],more:false})
+    }
+    assert.equal(ok(s.lookup({mode:'barcode',barcode:'19'})).items.length,0)
+  })
+}
+
+test('product service denies signed out, locked, expired and reset accounts', async t => {
+  const {db,service:s,login,auth} = fixture(t)
+  const denied = () => { denyManagement(s); error(s.lookup(scan)) }
+  denied()
+  await login('admin')
+  await auth.lock()
+  denied()
+  await auth.logout()
+  db.exec("UPDATE users SET must_change_password=1 WHERE username='manager'")
+  await login('manager')
+  denied()
+  await auth.logout()
+  const state = await login('admin')
+  const clock = t.mock.method(Date,'now',()=>state.expiresAt+1)
+  try { denied() } finally { clock.mock.restore() }
+})
+
+test('disabled features deny writes and checkout even for admin', async t => {
+  const {db,auth,login,policy} = fixture(t,'pro')
+  await login('admin')
+  for (const feature of ['products','variants','barcodes','units','categories','manualStock','lowStock','inventory','sales']) {
+    const features = {...policy.info.features,[feature]:false}
+    const s = createCatalogService(db,createPermissionService(auth,{...policy,info:{...policy.info,features}}))
+    if (feature !== 'sales') error(s.saveProduct(product(db)))
+    if (['products','variants','barcodes','units','inventory','sales'].includes(feature)) error(s.lookup(scan))
+  }
+  assert.equal(db.prepare('SELECT count(*) n FROM products').get().n,0)
+})
+
+test('malformed fields, duplicate labels and forged authority cannot write', async t => {
+  const {db,service:s,login} = fixture(t)
+  await login('admin')
+  const draft = product(db)
+  error(s.saveProduct(draft,1),'INVALID_INPUT')
+  error(s.saveProduct({...draft,actorId:1}),'INVALID_INPUT')
+  error(s.saveProduct({get mode(){assert.fail()},values:draft.values}),'INVALID_INPUT')
+  const rows = draft.values.variants
+  rows[1].nameEn = ' GOLD '
+  error(s.saveProduct(draft),'DUPLICATE_NAME')
+  rows[1].nameEn = 'Silver'
+  rows[1].priceMinor = -1
+  error(s.saveProduct(draft),'INVALID_INPUT')
+  rows[1].priceMinor = 123
+  Object.defineProperty(rows,1,{get(){assert.fail()}})
+  error(s.saveProduct(draft),'INVALID_INPUT')
+  for (const input of [null,{...scan,role:'admin'},{...scan,barcode:19},{mode:'sku',sku:''},
+    {mode:'search',search:' '},{mode:'search',search:'x',limit:101}]) error(s.lookup(input),'INVALID_INPUT')
+  assert.equal(db.prepare('SELECT count(*) n FROM products').get().n,0)
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,0)
+})
+
+test('revocation under write lock preserves audit and blocks activation', async t => {
+  const {db,service,login,auth,permissions} = fixture(t)
+  await login('admin')
+  const p = ok(service.saveProduct(product(db)))
+  const s = createCatalogService(db,{requirePermission(key){
+    if (db.isTransaction) auth.systemLock()
+    return permissions.requirePermission(key)
+  }})
+  error(s.setVariantActive({id:p.variants[1].id,active:false}))
+  assert.equal(db.prepare("SELECT count(*) n FROM security_audit WHERE action='lockSystem'").get().n,1)
+  assert.equal(db.prepare('SELECT sum(is_active) n FROM product_variants').get().n,2)
+  assert.equal(db.isTransaction,false)
+})
+
+test('inactive dependencies excluded, zero balance remains visible, session change hides results', async t => {
+  const {db,service:s,login} = fixture(t)
+  await login('admin')
+  const draft = product(db)
+  draft.values.categoryId = ok(s.saveCategory(category)).id
+  const p = ok(s.saveProduct(draft))
+  for (const table of ['categories','units','products','product_variants']) {
+    db.exec('UPDATE '+table+' SET is_active=0')
+    assert.deepEqual(ok(s.lookup(scan)),{items:[],more:false})
+    db.exec('UPDATE '+table+' SET is_active=1')
+  }
+  const id = p.variants[0].id
+  db.prepare("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled) VALUES(?,1,'sale',-3)").run(id)
+  assert.equal(ok(s.lookup(scan)).items[0].available,false)
+  const actor = {id:1,role:'admin'}
+  let calls = 0
+  const changed = createCatalogService(db,{requirePermission:()=> ++calls <= 3 ? actor : {...actor}})
+  error(changed.lookup(scan))
+})

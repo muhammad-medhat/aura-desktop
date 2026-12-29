@@ -104,7 +104,10 @@ async function compete(file, method, inputs, beforeRelease = () => {}) {
     })
     const [, results] = await Promise.all([start, Promise.all(jobs.map(j => j.finished))])
     return results.map(({ result, checks }) => {
-      assert.deepEqual(checks, [false, true], 'Expected authorization before and under the write lock')
+      if (method === 'saveProduct' || method === 'setProductActive') {
+        const lock = checks.indexOf(true)
+        assert.ok(lock > 0 && checks.slice(lock).every(Boolean), 'Expected preflight and locked product checks')
+      } else assert.deepEqual(checks, [false, true], 'Expected authorization before and under the write lock')
       return result
     })
   } finally {
@@ -238,3 +241,166 @@ test('late trigger failure rolls back activation and all side effects, then perm
   assert.equal(ok(svc.setUnitActive({ id:u.id,active:false })).active,false)
   integrity(db)
 })
+
+// Product flows use the real authentication, edition policy and on-disk WAL database.
+function draft(svc, opening = 3, code = 'pcs') {
+  const unitId = ok(svc.getUnitByCode(code)).id
+  return { mode:'create', values:{ nameAr:null, nameEn:'Ring', kind:'simple', categoryId:null,
+    variants:[{ nameAr:null, nameEn:null, sku:'RG-1', barcode:'00123', unitId,
+      costMinor:500, priceMinor:1250, openingQuantityScaled:opening, lowStockThresholdScaled:1 }] } }
+}
+function revise(expected, priceMinor) {
+  const {id,barcode,lowStockThresholdScaled} = expected.variants[0]
+  return {mode:'edit',expected,values:{nameAr:null,nameEn:'New Ring',kind:'simple',categoryId:null,
+    variants:[{id,nameAr:null,nameEn:null,sku:'RG-2',barcode,costMinor:600,priceMinor,lowStockThresholdScaled}]}}
+}
+const scan = {mode:'barcode',barcode:'00123'}
+function history(db) {
+  return ['sales','sale_items','purchases','purchase_items','stock_movements'].map(table =>
+    db.prepare('SELECT * FROM '+table+' ORDER BY id').all())
+}
+
+for (const [key, conflict] of [['sku','DUPLICATE_SKU'],['barcode','DUPLICATE_BARCODE']]) {
+  test('two logins race to register one '+key+' and only one opening posts', async t => {
+    const {db,svc,file} = await shop(t)
+    const first = draft(svc), second = draft(svc)
+    Object.assign(second.values.variants[0],key === 'sku' ?
+      {sku:'rg-1',barcode:'00999'} : {sku:'OTHER'})
+    const replies = await compete(file,'saveProduct',[first,second])
+    assert.equal(replies.filter(r => r.ok).length,1)
+    fails(replies.find(r => !r.ok),conflict)
+    assert.equal(ok(svc.listProducts()).items.length,1)
+    const winner = replies.findIndex(r => r.ok)
+    const rows = db.prepare(`SELECT username,quantity_change_scaled FROM stock_movements
+      JOIN users ON users.id=user_id`).all()
+    assert.deepEqual(rows.map(r => [r.username,r.quantity_change_scaled]),[[winner ? 'admin' : 'manager',3]])
+    integrity(db)
+  })
+}
+
+test('competing edits preserve the winner and checkout sees its committed price',async t => {
+  const {db,svc,file} = await shop(t)
+  const p = ok(svc.saveProduct(draft(svc)))
+  const before = history(db)
+  const results = await compete(file,'saveProduct',[revise(p,1600),revise(p,1700)])
+  fails(results.find(r => !r.ok),'STALE_RECORD')
+  const winner = ok(results.find(r => r.ok))
+  assert.deepEqual(ok(svc.getProduct(p.id)),winner)
+  assert.equal(ok(svc.lookup(scan)).items[0].priceMinor,winner.variants[0].priceMinor)
+  assert.deepEqual(history(db),before)
+  integrity(db)
+})
+
+test('fractional receipt committed during archive prevents hiding a positive balance',async t => {
+  const {db,svc,file,userId} = await shop(t)
+  const p = ok(svc.saveProduct(draft(svc,0,'m')))
+  const id = p.variants[0].id
+  const [r] = await compete(file,'setProductActive',[{id:p.id,active:false}],() => {
+    db.prepare(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+      VALUES(?,?,'adjustment',1,'0.001 m')`).run(id,userId)
+  })
+  fails(r,'NONZERO_STOCK')
+  assert.equal(ok(svc.getInventoryBalance(id)).quantityScaled,1)
+  assert.equal(ok(svc.lookup(scan)).items[0].available,true)
+  integrity(db)
+})
+
+test('purchase and sale snapshots survive edits, archive, reopen and historical return',async t => {
+  const {db,svc,userId,open,auth} = await shop(t,'pro')
+  const p = ok(svc.saveProduct(draft(svc,0)))
+  const id = p.variants[0].id
+  // Fixture invoices use the same ledger links and triggers as actual postings.
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    db.exec("INSERT INTO suppliers(name) VALUES('Vendor')")
+    db.prepare("INSERT INTO purchases(invoice_no,supplier_id,supplier_name,user_id) VALUES('P1',1,'Vendor',?)").run(userId)
+    const move = db.prepare('INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled) VALUES(?,?,?,?)')
+    const receipt = move.run(id,userId,'purchase',2)
+    db.prepare(`INSERT INTO purchase_items(purchase_id,variant_id,movement_id,sku,item_name,unit_code,quantity_scaled,unit_cost_minor,gross_minor)
+      VALUES(1,?,?,'RG-1','Ring','pcs',2,500,1000)`).run(id,receipt.lastInsertRowid)
+    db.prepare("INSERT INTO sales(invoice_no,user_id) VALUES('S1',?)").run(userId)
+    const sale = move.run(id,userId,'sale',-2)
+    db.prepare(`INSERT INTO sale_items(sale_id,variant_id,movement_id,sku,item_name,unit_code,quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor)
+      VALUES(1,?,?,'RG-1','Ring','pcs',2,1250,500,2500)`).run(id,sale.lastInsertRowid)
+    db.exec('COMMIT')
+  } catch (e) { if (db.isTransaction) db.exec('ROLLBACK'); throw e }
+  const before = history(db)
+  ok(svc.saveProduct(revise(p,1800)))
+  ok(svc.setProductActive({id:p.id,active:false}))
+  assert.deepEqual(ok(svc.lookup(scan)).items,[])
+  ok(svc.setProductActive({id:p.id,active:true}))
+  assert.equal(ok(svc.lookup(scan)).items[0].priceMinor,1800)
+  await auth.logout()
+  auth.dispose()
+  db.close()
+  const other = open()
+  assert.deepEqual(history(other),before)
+  assert.equal(other.prepare('SELECT sku FROM product_variants').get().sku,'RG-2')
+  other.exec('BEGIN IMMEDIATE')
+  try {
+    const m = other.prepare(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+      VALUES(?,?,'customer_return',1)`).run(id,userId)
+    other.prepare(`INSERT INTO sale_items(sale_id,variant_id,movement_id,original_item_id,sku,item_name,unit_code,quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor)
+      VALUES(1,?,?,1,'RG-1','Ring','pcs',1,1250,500,1250)`).run(id,m.lastInsertRowid)
+    other.exec('COMMIT')
+  } catch (e) { if (other.isTransaction) other.exec('ROLLBACK'); throw e }
+  assert.equal(other.prepare('SELECT net_minor FROM sale_balances').get().net_minor,1250)
+  assert.equal(other.prepare('SELECT net_minor FROM purchase_balances').get().net_minor,1000)
+  assert.equal(other.prepare('SELECT quantity_scaled FROM inventory_balances').get().quantity_scaled,1)
+  integrity(other)
+})
+
+test('late ledger failure rolls back all variants and permits exactly one clean retry',async t => {
+  const {db,svc} = await shop(t)
+  const input = draft(svc,1250,'m')
+  input.values.kind = 'variable'
+  const [a] = input.values.variants
+  a.nameEn = 'Gold'
+  input.values.variants.push({...a,nameEn:'Silver',sku:'S',barcode:'002',openingQuantityScaled:250})
+  db.exec(`CREATE TEMP TRIGGER fail_second AFTER INSERT ON stock_movements
+    WHEN NEW.quantity_change_scaled=250 BEGIN SELECT RAISE(FAIL,'private failure'); END`)
+  fails(svc.saveProduct(input),'FAILED')
+  for (const table of ['products','product_variants','stock_movements']) {
+    assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0)
+  }
+  db.exec('DROP TRIGGER fail_second')
+  const p = ok(svc.saveProduct(input))
+  assert.deepEqual(p.variants.map(v => ok(svc.getInventoryBalance(v.id)).quantityScaled),[1250,250])
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,2)
+  integrity(db)
+})
+
+for (const edition of ['standard','pro']) {
+  test(edition+' cashier sees committed public fields only and loses access on external revocation',async t => {
+    const {db,open,svc,auth} = await shop(t,edition)
+    const p = ok(svc.saveProduct(draft(svc)))
+    const before = history(db)
+    const other = open()
+    db.prepare(`INSERT INTO users(role_id,username,display_name,password_hash)
+      SELECT id,code,code,? FROM roles WHERE code='cashier'`).run(hash)
+    await auth.logout()
+    assert.equal((await auth.login({username:'cashier',password})).ok,true)
+    other.exec("BEGIN IMMEDIATE; UPDATE product_variants SET price_minor=9876, is_active=0")
+    try {
+      for (const q of [scan,{mode:'sku',sku:'rg-1'},{mode:'search',search:'ring'}]) {
+        assert.deepEqual(ok(svc.lookup(q)),{items:[{
+          variantId:p.variants[0].id,productName:{nameAr:null,nameEn:'Ring'},
+          variantName:{nameAr:null,nameEn:null},sku:'RG-1',barcode:'00123',priceMinor:1250,
+          unit:{code:'pcs',nameAr:'قطعة',nameEn:'Piece',decimalPlaces:0},available:true
+        }],more:false})
+      }
+    } finally { other.exec('ROLLBACK') }
+    fails(svc.lookup({...scan,includeCost:true}),'INVALID_INPUT')
+    fails(svc.lookup({...scan,barcode:"00123' OR 1=1 --",actorId:1}),'INVALID_INPUT')
+    assert.deepEqual(ok(svc.lookup({mode:'search',search:"' OR 1=1 --"})).items,[])
+    fails(svc.saveProduct(revise(p,1)),'FORBIDDEN')
+    fails(svc.getInventoryBalance(p.variants[0].id),'FORBIDDEN')
+    fails(svc.getProduct(p.id),'FORBIDDEN')
+    other.exec("UPDATE users SET is_active=0 WHERE username='cashier'")
+    fails(svc.lookup(scan),'FORBIDDEN')
+    assert.equal(auth.getStateForAuthorization().status,'signedOut')
+    assert.deepEqual(history(db),before)
+    assert.equal(db.prepare('SELECT price_minor FROM product_variants').get().price_minor,1250)
+    integrity(db)
+  })
+}

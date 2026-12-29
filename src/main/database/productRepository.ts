@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance, SaveProductInput, SetActiveInput } from '../../shared/catalog'
+import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance, SaveProductInput, SetActiveInput, LookupInput, CheckoutItem } from '../../shared/catalog'
 
 class ProductError extends Error {
   readonly code: CatalogError
@@ -271,7 +271,8 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
       if (db.isTransaction) fail('BUSY')
       db.exec('BEGIN IMMEDIATE')
       try {
-        if (authorizeWrite() !== true || !integer(actorId,1) ||
+        if (authorizeWrite() !== true) { db.exec('COMMIT'); fail('FORBIDDEN') }
+        if (!integer(actorId,1) ||
             !db.prepare('SELECT id FROM users WHERE id=? AND is_active=1').get(actorId)) fail('FORBIDDEN')
         record(input,['id','active'])
         if (!integer(input.id,1) || typeof input.active !== 'boolean') fail('INVALID_INPUT')
@@ -321,5 +322,60 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
   function setVariantActive(input: SetActiveInput, actorId: number): CatalogResult<ProductDetail> {
     return changeActive(input,actorId,true)
   }
-  return {createProduct,saveProduct,listProducts,getProduct,getVariant,getInventoryBalance,setProductActive,setVariantActive}
+  // The checkout query never selects costs, thresholds or exact quantities.
+  function lookup(input: LookupInput): CatalogResult<Page<CheckoutItem>> {
+    return read(() => {
+      record(input, ['mode'], ['sku','barcode','search','limit','offset'])
+      let predicate: string
+      let params: string[]
+      let limit = 1, offset = 0
+      if (input.mode === 'search') {
+        record(input, ['mode','search'], ['limit','offset'])
+        const q = clean(input.search)
+        limit = input.limit === undefined ? 25 : input.limit
+        offset = input.offset === undefined ? 0 : input.offset
+        if (!q || !integer(limit, 1) || limit > 100 || !integer(offset)) fail('INVALID_INPUT')
+        predicate = `(instr(p.name_ar,?) OR instr(lower(p.name_en),lower(?))
+          OR instr(v.name_ar,?) OR instr(lower(v.name_en),lower(?))
+          OR instr(lower(v.sku),lower(?)) OR instr(v.barcode,?))`
+        params = [q,q,q,q,q,q]
+      } else if (input.mode === 'sku' || input.mode === 'barcode') {
+        record(input, ['mode',input.mode])
+        const code = clean(input.mode === 'sku' ? input.sku : input.barcode)
+        if (!code) fail('INVALID_INPUT')
+        predicate = input.mode === 'sku' ? 'v.sku=?' : 'v.barcode=?'
+        params = [code]
+      } else fail('INVALID_INPUT')
+
+      const rows = db.prepare(`
+        SELECT v.id, p.name_ar AS pa, p.name_en AS pe, v.name_ar AS va, v.name_en AS ve,
+               v.sku, v.barcode, v.price_minor, u.code, u.name_ar, u.name_en, u.decimal_places,
+               (SELECT coalesce(sum(m.quantity_change_scaled),0)>0
+                  FROM stock_movements m WHERE m.variant_id=v.id) AS available
+        FROM product_variants v
+        JOIN products p ON p.id=v.product_id
+        JOIN units u ON u.id=v.unit_id
+        LEFT JOIN categories c ON c.id=p.category_id
+        WHERE p.is_active=1 AND v.is_active=1 AND u.is_active=1
+          AND (p.category_id IS NULL OR c.is_active=1) AND ${predicate}
+        ORDER BY coalesce(p.name_ar,p.name_en) COLLATE NOCASE,p.id,v.id
+        LIMIT ? OFFSET ?`).all(...params,limit+1,offset)
+      const items = rows.slice(0,limit).map((r): CheckoutItem => {
+        const dp = r.decimal_places
+        if (dp !== 0 && dp !== 1 && dp !== 2 && dp !== 3) fail('FAILED')
+        return {
+          variantId: number(r.id,1),
+          productName: r.pa === null ? {nameAr:null,nameEn:text(r.pe)}
+            : {nameAr:text(r.pa),nameEn:optionalText(r.pe)},
+          variantName: r.va === null ? {nameAr:null,nameEn:optionalText(r.ve)}
+            : {nameAr:text(r.va),nameEn:optionalText(r.ve)},
+          sku: text(r.sku), barcode: optionalText(r.barcode), priceMinor: number(r.price_minor),
+          unit: {code:text(r.code),nameAr:text(r.name_ar),nameEn:text(r.name_en),decimalPlaces:dp},
+          available: flag(r.available)
+        }
+      })
+      return {items,more:rows.length>limit}
+    })
+  }
+  return {lookup,createProduct,saveProduct,listProducts,getProduct,getVariant,getInventoryBalance,setProductActive,setVariantActive}
 }

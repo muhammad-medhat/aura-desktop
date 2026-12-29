@@ -60,6 +60,11 @@ export function createPermissionService(auth: Source, access: Policy) {
       return false
     }
     const [feature, roles] = rules[key]
+    // The checkout projection contains barcodes, unit details and availability.
+    if (key === 'products.lookup' && (
+      !access.info.features.barcodes || !access.info.features.variants ||
+      !access.info.features.units || !access.info.features.inventory
+    )) return false
     return roles.includes(user.role) && access.info.features[feature] === true
   }
 
