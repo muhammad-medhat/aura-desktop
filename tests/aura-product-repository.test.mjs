@@ -48,3 +48,57 @@ test('inactive unit and invalid simple shape are rejected',t=>{
 test('caller transaction is preserved',t=>{
   const {db,draft,create}=fixture(t);db.exec('BEGIN');assert.deepEqual(create(draft),{ok:false,code:'BUSY'});assert.equal(db.isTransaction,true);db.exec('ROLLBACK')
 })
+
+test('list search matches names, variant names, SKU and barcode literally',t=>{
+  const {db,draft,variant,create}=fixture(t)
+  assert.equal(create({...draft,nameAr:'خاتم',kind:'variable',variants:[{...variant,nameEn:'Gold',sku:'ABC-1',barcode:'00123'},{...variant,nameEn:'Silver',sku:'ABC-2'}]}).ok,true)
+  const repo=createProductRepository(db,()=>true)
+  for(const search of ['خاتم','ring','gold','abc','00123']) assert.equal(repo.listProducts({search}).data.items.length,1)
+  for(const search of ['%','_','\' OR 1=1 --']) assert.equal(repo.listProducts({search}).data.items.length,0)
+})
+test('category and activation filters and stable pagination',t=>{
+  const {db,draft,create}=fixture(t)
+  const categoryId=Number(db.prepare("INSERT INTO categories(name_en) VALUES('Jewelry')").run().lastInsertRowid)
+  const a=create({...draft,categoryId}).data.id
+  const b=create(draft).data.id
+  db.prepare('UPDATE products SET is_active=0 WHERE id=?').run(b)
+  const repo=createProductRepository(db,()=>true)
+  assert.deepEqual(repo.listProducts({limit:1}).data,{items:[repo.getProduct(a).data].map(({variants,...p})=>p),more:true})
+  assert.equal(repo.listProducts({limit:1,offset:1}).data.items[0].id,b)
+  assert.equal(repo.listProducts({categoryId:null,active:false}).data.items[0].id,b)
+  assert.equal(repo.listProducts({categoryId,active:true}).data.items[0].id,a)
+  assert.equal(repo.listProducts({offset:2}).data.more,false)
+})
+test('detail preserves variant ordering and inactive variants',t=>{
+  const {db,draft,variant,create}=fixture(t)
+  const p=create({...draft,kind:'variable',variants:[{...variant,nameEn:'Gold'},{...variant,nameEn:'Silver'}]}).data
+  const repo=createProductRepository(db,()=>true)
+  assert.deepEqual(repo.getProduct(p.id).data,p)
+  db.prepare('UPDATE product_variants SET is_active=0 WHERE id=?').run(p.variants[1].id)
+  assert.equal(repo.getProduct(p.id).data.variants[1].active,false)
+  assert.equal(repo.getVariant(p.variants[1].id).data.active,false)
+})
+test('inventory balance uses ledger, fractional precision and threshold',t=>{
+  const {db,draft,variant,create}=fixture(t)
+  const unitId=db.prepare("SELECT id FROM units WHERE code='m'").get().id
+  const v=create({...draft,variants:[{...variant,unitId,openingQuantityScaled:1250,lowStockThresholdScaled:500}]}).data.variants[0]
+  const repo=createProductRepository(db,()=>true)
+  assert.deepEqual(repo.getInventoryBalance(v.id).data,{variantId:v.id,sku:v.sku,unitCode:'m',decimalPlaces:3,quantityScaled:1250,lowStockThresholdScaled:500,isLowStock:false})
+  db.prepare("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled) VALUES(?,1,'sale',-750)").run(v.id)
+  assert.equal(repo.getInventoryBalance(v.id).data.quantityScaled,500)
+  assert.equal(repo.getInventoryBalance(v.id).data.isLowStock,true)
+})
+test('read validation and missing records',t=>{
+  const {db}=fixture(t); const repo=createProductRepository(db,()=>true)
+  for(const f of [null,[],{limit:101},{offset:-1},{active:1},{categoryId:0},{search:12},{extra:true}]) assert.deepEqual(repo.listProducts(f),{ok:false,code:'INVALID_INPUT'})
+  for(const method of [repo.getProduct,repo.getVariant,repo.getInventoryBalance]) {
+    assert.deepEqual(method(0),{ok:false,code:'INVALID_INPUT'})
+    assert.deepEqual(method(999),{ok:false,code:'NOT_FOUND'})
+  }
+})
+test('zero stock is returned and read preserves caller transaction',t=>{
+  const {db,draft,variant,create}=fixture(t)
+  const v=create({...draft,variants:[{...variant,openingQuantityScaled:0}]}).data.variants[0]
+  const repo=createProductRepository(db,()=>true)
+  db.exec('BEGIN'); assert.equal(repo.getInventoryBalance(v.id).data.quantityScaled,0); assert.equal(db.isTransaction,true); db.exec('ROLLBACK')
+})

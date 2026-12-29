@@ -154,3 +154,14 @@ export interface CatalogBridge {
   setProductActive(input: SetActiveInput): Promise<CatalogResult<ProductDetail>>
   setVariantActive(input: SetActiveInput): Promise<CatalogResult<ProductDetail>>
 }
+
+// Internal inventory projection; not exposed through IPC in this step.
+export interface InventoryBalance {
+  variantId: number
+  sku: string
+  unitCode: string
+  decimalPlaces: DecimalPlaces
+  quantityScaled: number
+  lowStockThresholdScaled: number
+  isLowStock: boolean
+}

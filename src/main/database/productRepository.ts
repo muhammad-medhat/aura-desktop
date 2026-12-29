@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
-import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant } from '../../shared/catalog'
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance } from '../../shared/catalog'
 
 class ProductError extends Error {
   readonly code: CatalogError
@@ -91,5 +91,92 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
       return {ok:false,code:'FAILED'}
     }
   }
-  return {createProduct}
+  // Reads are internal; the future catalog service must authorize management access.
+  type Row = Record<string, SQLOutputValue>
+  function number(value: SQLOutputValue, min = 0): number {
+    if (!integer(value, min)) fail('FAILED')
+    return value
+  }
+  function text(value: SQLOutputValue): string {
+    if (typeof value !== 'string') fail('FAILED')
+    return value
+  }
+  function optionalText(value: SQLOutputValue): string | null {
+    return value === null ? null : text(value)
+  }
+  function flag(value: SQLOutputValue): boolean {
+    if (value !== 0 && value !== 1) fail('FAILED')
+    return value === 1
+  }
+  function decodeProduct(row: Row): Product {
+    const ar = optionalText(row.name_ar), en = optionalText(row.name_en)
+    const names = ar !== null ? {nameAr:ar,nameEn:en} : en !== null ? {nameAr:null,nameEn:en} : fail('FAILED')
+    return {...names,id:number(row.id,1),categoryId:row.category_id === null ? null : number(row.category_id,1),active:flag(row.is_active),createdAt:text(row.created_at)}
+  }
+  function decodeVariant(row: Row): ProductVariant {
+    const ar = optionalText(row.name_ar), en = optionalText(row.name_en)
+    const names = ar !== null ? {nameAr:ar,nameEn:en} : en !== null ? {nameAr:null,nameEn:en} : {nameAr:null,nameEn:null}
+    return {...names,id:number(row.id,1),productId:number(row.product_id,1),unitId:number(row.unit_id,1),sku:text(row.sku),barcode:optionalText(row.barcode),costMinor:number(row.cost_minor),priceMinor:number(row.price_minor),lowStockThresholdScaled:number(row.low_stock_threshold_scaled),active:flag(row.is_active),createdAt:text(row.created_at)}
+  }
+  function read<T>(work: () => T): CatalogResult<T> {
+    try { return {ok:true,data:work()} }
+    catch (error) {
+      if (error instanceof ProductError) return {ok:false,code:error.code}
+      if (error instanceof Error && 'errcode' in error && typeof error.errcode === 'number' && [5,6].includes(error.errcode & 255)) return {ok:false,code:'BUSY'}
+      return {ok:false,code:'FAILED'}
+    }
+  }
+  const productColumns = 'p.id,p.category_id,p.name_ar,p.name_en,p.is_active,p.created_at'
+  const variantColumns = 'id,product_id,unit_id,name_ar,name_en,sku,barcode,cost_minor,price_minor,low_stock_threshold_scaled,is_active,created_at'
+  function listProducts(filter: ProductFilter = {}): CatalogResult<Page<Product>> {
+    return read(() => {
+      record(filter, [], ['search','active','categoryId','limit','offset'])
+      const {search='',active,categoryId,limit=25,offset=0} = filter
+      if (!integer(limit,1) || limit > 100 || !integer(offset) ||
+          (active !== undefined && typeof active !== 'boolean') ||
+          (categoryId !== undefined && categoryId !== null && !integer(categoryId,1))) fail('INVALID_INPUT')
+      const q = clean(search), a = active === undefined ? null : Number(active)
+      const rows = db.prepare(`SELECT ${productColumns} FROM products p
+        WHERE (? IS NULL OR p.is_active=?) AND (?=0 OR p.category_id IS ?)
+        AND (?='' OR instr(p.name_ar,?)>0 OR instr(lower(p.name_en),lower(?))>0
+          OR EXISTS (SELECT 1 FROM product_variants v WHERE v.product_id=p.id AND
+            (instr(v.name_ar,?)>0 OR instr(lower(v.name_en),lower(?))>0 OR instr(lower(v.sku),lower(?))>0 OR instr(v.barcode,?)>0)))
+        ORDER BY coalesce(p.name_ar,p.name_en) COLLATE NOCASE,p.id LIMIT ? OFFSET ?`)
+        .all(a,a,Number(categoryId !== undefined),categoryId ?? null,q,q,q,q,q,q,q,limit+1,offset)
+      return {items:rows.slice(0,limit).map(decodeProduct),more:rows.length>limit}
+    })
+  }
+  function getProduct(id: number): CatalogResult<ProductDetail> {
+    return read(() => {
+      if (!integer(id,1)) fail('INVALID_INPUT')
+      // One statement gives a consistent product and variant snapshot.
+      const rows = db.prepare(`SELECT ${productColumns},v.id AS variant_id,v.product_id,v.unit_id,
+        v.name_ar AS variant_ar,v.name_en AS variant_en,v.sku,v.barcode,v.cost_minor,v.price_minor,
+        v.low_stock_threshold_scaled,v.is_active AS variant_active,v.created_at AS variant_created
+        FROM products p LEFT JOIN product_variants v ON v.product_id=p.id WHERE p.id=? ORDER BY v.id`).all(id)
+      if (!rows.length) fail('NOT_FOUND')
+      const product = decodeProduct(rows[0])
+      const variants = rows.map(r => decodeVariant({...r,id:r.variant_id,name_ar:r.variant_ar,name_en:r.variant_en,is_active:r.variant_active,created_at:r.variant_created}))
+      return {...product,variants:variants as [ProductVariant,...ProductVariant[]]}
+    })
+  }
+  function getVariant(id: number): CatalogResult<ProductVariant> {
+    return read(() => {
+      if (!integer(id,1)) fail('INVALID_INPUT')
+      const row = db.prepare(`SELECT ${variantColumns} FROM product_variants WHERE id=?`).get(id)
+      if (!row) fail('NOT_FOUND')
+      return decodeVariant(row)
+    })
+  }
+  function getInventoryBalance(variantId: number): CatalogResult<InventoryBalance> {
+    return read(() => {
+      if (!integer(variantId,1)) fail('INVALID_INPUT')
+      const r = db.prepare('SELECT variant_id,sku,unit_code,decimal_places,quantity_scaled,low_stock_threshold_scaled,is_low_stock FROM inventory_balances WHERE variant_id=?').get(variantId)
+      if (!r) fail('NOT_FOUND')
+      const decimalPlaces = number(r.decimal_places)
+      if (decimalPlaces !== 0 && decimalPlaces !== 1 && decimalPlaces !== 2 && decimalPlaces !== 3) fail('FAILED')
+      return {variantId:number(r.variant_id,1),sku:text(r.sku),unitCode:text(r.unit_code),decimalPlaces,quantityScaled:number(r.quantity_scaled),lowStockThresholdScaled:number(r.low_stock_threshold_scaled),isLowStock:flag(r.is_low_stock)}
+    })
+  }
+  return {createProduct,listProducts,getProduct,getVariant,getInventoryBalance}
 }
