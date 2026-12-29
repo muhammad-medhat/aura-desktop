@@ -7,7 +7,10 @@ out
 
 *bbb*
 *.bak
+*.bkp
 *.zip
 Aura-POS-*
 chatgpt
 powershell.md
+*.patch
+patch
