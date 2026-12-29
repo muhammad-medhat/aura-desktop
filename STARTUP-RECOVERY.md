@@ -1,55 +1,14 @@
-# Aura POS 4.7.9
+# Aura POS startup recovery
 
-Extract into the project root. No existing source files are replaced. This step does not enable a restore button.
+## Electron startup order
 
-## Connect Electron
+The current implementation lives in `src/main/index.ts`. Keep the following order when making changes.
 
-Open `src/main/index.ts`. Keep the existing imports for createBackupPaths and runMigrations. Add this import.
-
-```ts
-import { recoverBeforeStartup } from './backup/startupRecovery'
-```
-
-Find `app.whenReady().then(() => {`. Replace the lines from that line through the closing brace of the backup directory initialization catch block with the following. Keep the existing `let db: DatabaseSync` and everything below it. If you already have a single-instance lock, reuse it instead of acquiring another one.
-
-```ts
-app.whenReady().then(() => {
-  if (!app.requestSingleInstanceLock()) {
-    app.quit()
-    return
-  }
-
-  try {
-    const paths = createBackupPaths(app.getPath('userData'))
-    paths.ensureDirectories()
-    const recovery = recoverBeforeStartup(paths, runMigrations)
-    if (!recovery.ok) {
-      console.error('Recovery blocked startup', recovery.reason)
-      dialog.showErrorBox(
-        'Aura POS',
-        'Database recovery requires attention. Keep all recovery files.\n' +
-          'تعذّر التحقق من قاعدة البيانات. احتفظ بجميع ملفات الاسترداد.\n' +
-          recovery.reason
-      )
-      app.quit()
-      return
-    }
-    console.log('Startup recovery:', recovery.action)
-    console.log('Backup storage initialized successfully')
-  } catch (error) {
-    console.error('Startup storage check failed', error)
-    dialog.showErrorBox(
-      'Aura POS',
-      'Cannot check recovery storage.\nتعذّر فحص مجلد الاسترداد.'
-    )
-    app.quit()
-    return
-  }
-
-  registerEditionIpc()
-```
-
-The next existing statements should declare the database variable, call initializeDatabase() and then runMigrations(db). Do not move database initialization above this guard. The recovery module only calls runMigrations on a temporary in-memory reference when there is a pending journal. Check that closeDatabase() on will-quit tolerates an unopened connection.
+1. Acquire the single-instance lock and initialize backup storage.
+2. Run `recoverBeforeStartup(paths, runMigrations)` before opening the shop. Stop on recovery errors. The recovery service uses the migration runner only for an in-memory reference.
+3. Open SQLite, register the shutdown cleanup, then await `upgradeAtStartup(db)`. Stop if it fails or returns false.
+4. Start the scheduler, then create the window.
+5. Register edition, setup and backup IPC for that window before loading React. The edition handler requires the main window and expected page URL.
 
 ## Verify
 

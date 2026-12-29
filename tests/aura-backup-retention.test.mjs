@@ -14,7 +14,7 @@ import {
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { createBackupService } from '../src/main/backup/backupService.ts'
 import { createBackupHistory } from '../src/main/backup/backupHistory.ts'
@@ -30,7 +30,7 @@ function fixture(t) {
     rmSync(root, { recursive: true, force: true })
   })
   for (const m of migrations) db.exec(m.sql)
-  db.exec('PRAGMA user_version=12')
+  db.exec('PRAGMA user_version=' + currentSchema)
   const paths = createBackupPaths(join(root, 'aura-pos'))
   paths.ensureDirectories()
   const lock = join(dirname(paths.restoreState), 'retention.lock')
@@ -41,7 +41,7 @@ function fixture(t) {
   const service = make({ automatic: 1, safety: 1, upgrade: 1 })
   let day = 0
   async function add(kind = 'automatic') {
-    const result = await writer.createBackup({ kind, schemaVersion: 12 })
+    const result = await writer.createBackup({ kind, schemaVersion: currentSchema })
     assert.equal(result.ok, true)
     const m = result.data
     const dir = paths.directories[kind]

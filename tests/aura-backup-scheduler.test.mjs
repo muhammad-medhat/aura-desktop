@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { createBackupService } from '../src/main/backup/backupService.ts'
 import { createBackupHistory } from '../src/main/backup/backupHistory.ts'
@@ -29,7 +29,7 @@ function fixture(t,setup=true) {
     rmSync(root,{recursive:true,force:true,maxRetries:3})
   })
   for (const m of migrations) db.exec(m.sql)
-  db.exec('PRAGMA user_version=12')
+  db.exec('PRAGMA user_version=' + currentSchema)
   if (setup) db.exec("INSERT INTO settings VALUES('setup.admin_created','1')")
   const history=createBackupHistory(paths,parseMetadata)
   const validator=createBackupValidator(paths,migrations)

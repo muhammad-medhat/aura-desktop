@@ -7,7 +7,7 @@ import { mkdtempSync, readdirSync, rmSync, mkdirSync, readFileSync, writeFileSyn
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { hashPassword } from '../src/main/services/passwordService.ts'
 
@@ -53,6 +53,8 @@ globalThis.__dirname=process.cwd()
 process.env.ELECTRON_RENDERER_URL='http://localhost:5173/'
 delete process.env.AURA_PREVIEW_EDITION
 process.isMainFrame=true
+process.contextIsolated=true
+process.sandboxed=true
 const hooks=registerHooks({
   resolve(spec,ctx,next){
     if (spec==='../editionIpc' && ctx.parentURL.endsWith('/backupIpc.ts')) {
@@ -77,7 +79,7 @@ after(async()=>{
   rmSync(root,{recursive:true,force:true,maxRetries:3})
 })
 for (const m of migrations) db.exec(m.sql)
-db.exec("PRAGMA user_version=12; INSERT INTO settings VALUES ('setup.admin_created','1')")
+db.exec(`PRAGMA user_version=${currentSchema}; INSERT INTO settings VALUES ('setup.admin_created','1')`)
 const insert=db.prepare('INSERT INTO users(role_id,username,display_name,password_hash) SELECT id,?,?,? FROM roles WHERE code=?')
 insert.run(user,'Owner',hash,'admin')
 insert.run('staff','Staff',hash,'cashier')

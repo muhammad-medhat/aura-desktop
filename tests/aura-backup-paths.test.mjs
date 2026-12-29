@@ -1,3 +1,4 @@
+import { CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -17,10 +18,10 @@ test('creates the directory tree without creating any files', (t) => {
   paths.ensureDirectories()
   assert.deepEqual(readdirSync(root).sort(), ['backups', 'logs', 'recovery'])
   assert.deepEqual(readdirSync(join(root, 'backups')).sort(), ['automatic', 'manual', 'safety', 'upgrades'])
-  assert.deepEqual(readdirSync(join(root, 'recovery')), ['staging'])
+  assert.deepEqual(readdirSync(join(root, 'recovery')).sort(), ['staging', 'validation'])
   assert.equal(paths.restoreState, join(root, 'recovery', 'restore-state.json'))
   assert.equal(paths.backupLog, join(root, 'logs', 'backup.log'))
-  for (const dir of [...Object.values(paths.directories), paths.staging, dirname(paths.backupLog)]) {
+  for (const dir of [...Object.values(paths.directories), paths.staging, paths.validation, dirname(paths.backupLog)]) {
     assert.deepEqual(readdirSync(dir), [])
   }
 })
@@ -38,8 +39,8 @@ test('repeated initialization preserves existing backups and recovery state', (t
 test('routes all kinds and pairs UTC filenames without writing files', (t) => {
   const { paths, temp } = fixture(t)
   const time = new Date('2026-12-27T16:30:25+02:00')
-  for (const [kind, label] of [['manual','manual'], ['automatic','auto'], ['safety','safety'], ['upgrade','upgrade-v12']]) {
-    const files = paths.newBackup({ kind, schemaVersion: 12 }, time)
+  for (const [kind, label] of [['manual','manual'], ['automatic','auto'], ['safety','safety'], ['upgrade','upgrade-v' + currentSchema]]) {
+    const files = paths.newBackup({ kind, schemaVersion: currentSchema }, time)
     assert.equal(dirname(files.database), paths.directories[kind])
     assert.ok(basename(files.database).startsWith('aura-pos-' + label + '-20261227-143025Z-'))
     assert.equal(files.metadata, files.database.slice(0, -3) + '.json')

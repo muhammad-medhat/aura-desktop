@@ -1,3 +1,4 @@
+import { CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -16,7 +17,7 @@ function fixture(t) {
     db.close()
     rmSync(root, { recursive: true, force: true })
   })
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=12; CREATE TABLE sales(id INTEGER PRIMARY KEY, item TEXT); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO sales(item) VALUES ('سوار')")
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=${currentSchema}; CREATE TABLE sales(id INTEGER PRIMARY KEY, item TEXT); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO sales(item) VALUES ('سوار')`)
   const paths = createBackupPaths(root)
   paths.ensureDirectories()
   const service = createBackupService(db, paths, '1.0.0')
@@ -35,7 +36,7 @@ test('live WAL sale survives in a standalone copy with matching JSON and SHA-256
   const file = join(dir, names.find(n => n.endsWith(result.data.id + '.db')))
   const data = JSON.parse(readFileSync(file.slice(0,-3) + '.json', 'utf8'))
   assert.deepEqual(data, result.data)
-  assert.equal(data.schemaVersion, 12)
+  assert.equal(data.schemaVersion, currentSchema)
   assert.equal(data.sizeBytes, statSync(file).size)
   assert.equal(data.sha256, createHash('sha256').update(readFileSync(file)).digest('hex'))
   db.exec("INSERT INTO sales(item) VALUES ('later')")
@@ -51,7 +52,7 @@ test('live WAL sale survives in a standalone copy with matching JSON and SHA-256
 test('routes all four backup kinds', async t => {
   const { paths, service } = fixture(t)
   for (const kind of Object.keys(paths.directories)) {
-    const result = await service.createBackup(kind === 'upgrade' ? { kind, schemaVersion: 12 } : { kind })
+    const result = await service.createBackup(kind === 'upgrade' ? { kind, schemaVersion: currentSchema } : { kind })
     assert.equal(result.data?.kind, kind)
     assert.equal(readdirSync(paths.directories[kind]).length, 2)
   }
@@ -79,7 +80,7 @@ test('rejects invalid requests and cleans mismatched upgrades', async t => {
   for (const input of [null, { kind: '../' }, { kind: 'upgrade' }]) {
     assert.equal((await service.createBackup(input)).code, 'INVALID_INPUT')
   }
-  assert.equal((await service.createBackup({ kind: 'upgrade', schemaVersion: 11 })).code, 'INCOMPATIBLE_SCHEMA')
+  assert.equal((await service.createBackup({ kind: 'upgrade', schemaVersion: currentSchema - 1 })).code, 'INCOMPATIBLE_SCHEMA')
   assert.deepEqual(readdirSync(paths.directories.upgrade), [])
   assert.equal((await service.createBackup(manual)).ok, true)
 })

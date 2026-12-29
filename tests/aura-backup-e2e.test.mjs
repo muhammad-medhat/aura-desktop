@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { createBackupService } from '../src/main/backup/backupService.ts'
 import { createBackupHistory } from '../src/main/backup/backupHistory.ts'
@@ -56,7 +56,7 @@ async function shop(t) {
   scheduler.configure({enabled:true,times:['00:00'],weekdays:[0,1,2,3,4,5,6]})
   const restart = () => recoverBeforeStartup(paths,ref=>{
     for (const m of migrations) ref.exec(m.sql)
-    ref.exec('PRAGMA user_version=12')
+    ref.exec('PRAGMA user_version=' + currentSchema)
   })
   const restore = backupId => createBackupRestoreService(options).restoreOffline({backupId,confirmed:true})
   const marker = join(dirname(paths.restoreState),'upgrade-state.json')
@@ -80,7 +80,7 @@ async function checkFile(file,n) {
     const scalar = sql => Object.values(db.prepare(sql).get())[0]
     assert.equal(scalar('PRAGMA integrity_check'),'ok')
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
-    assert.equal(scalar('PRAGMA user_version'),12)
+    assert.equal(scalar('PRAGMA user_version'),currentSchema)
     assert.equal(scalar('SELECT sum(quantity_change_scaled) FROM stock_movements'),10-2*n)
     assert.equal(scalar('SELECT count(*) FROM sales'),n)
     assert.equal(scalar('SELECT count(*) FROM sale_balances WHERE net_minor=2500 AND paid_minor=2500 AND balance_minor=0'),n)

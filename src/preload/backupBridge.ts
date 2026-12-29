@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import { canExposeBridge } from './canExposeBridge'
 import type { BackupApi } from '../shared/backupApi'
 
 const bridge: BackupApi = {
@@ -13,4 +14,7 @@ const bridge: BackupApi = {
   setSchedule: value => ipcRenderer.invoke('aura:backup:configure',value),
   previewRetention: () => ipcRenderer.invoke('aura:backup:retention')
 }
-if (process.isMainFrame) contextBridge.exposeInMainWorld('auraBackup',Object.freeze(bridge))
+
+if (canExposeBridge()) {
+  contextBridge.exposeInMainWorld('auraBackup', Object.freeze(bridge))
+}

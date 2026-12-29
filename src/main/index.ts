@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, dialog } from 'electron'
+import { app, shell, BrowserWindow, dialog } from 'electron'
 import type { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -22,6 +22,10 @@ import { upgradeAtStartup } from './backup/upgradeAtStartup'
 import { installBackupScheduler } from './backup/installBackupScheduler'
 import { registerBackupIpc } from './backup/backupIpc'
 
+// Electron requires the application-wide default before ready. Test launchers
+// can import this entry later, so every window also sets sandbox explicitly.
+if (!app.isReady()) app.enableSandbox()
+
 // --------------------------------------------------
 // Create application window
 // --------------------------------------------------
@@ -44,9 +48,20 @@ function createWindow(db: DatabaseSync): void {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false
     }
   })
+
+  const devUrl = is.dev && process.env['ELECTRON_RENDERER_URL']
+  const htmlPath = join(__dirname, '../renderer/index.html')
+  const expectedPage = devUrl || pathToFileURL(htmlPath).href
+
+  registerEditionIpc(mainWindow, expectedPage)
 
   // Register setup wizard IPC handlers.
   registerSetupIpc(mainWindow, db)
@@ -60,13 +75,6 @@ function createWindow(db: DatabaseSync): void {
   mainWindow.on('ready-to-show', () => {
     mainWindow.show()
   })
-
-  // Determine the trusted renderer URL.
-  const devUrl = is.dev && process.env['ELECTRON_RENDERER_URL']
-
-  const htmlPath = join(__dirname, '../renderer/index.html')
-
-  const expectedPage = devUrl || pathToFileURL(htmlPath).href
 
   // Prevent navigation to untrusted pages.
   mainWindow.webContents.on('will-navigate', (event, url) => {
@@ -142,13 +150,7 @@ async function startApplication(): Promise<void> {
   }
 
   // ------------------------------------------------
-  // 2. Initialize edition management
-  // ------------------------------------------------
-
-  registerEditionIpc()
-
-  // ------------------------------------------------
-  // 3. Initialize database and protected upgrades
+  // 2. Initialize database and protected upgrades
   // ------------------------------------------------
 
   let db: DatabaseSync
@@ -183,7 +185,7 @@ async function startApplication(): Promise<void> {
   }
 
   // ------------------------------------------------
-  // 4. Initialize automatic backup scheduler
+  // 3. Initialize automatic backup scheduler
   // ------------------------------------------------
 
   try {
@@ -200,7 +202,7 @@ async function startApplication(): Promise<void> {
   }
 
   // ------------------------------------------------
-  // 5. Configure Electron
+  // 4. Configure Electron
   // ------------------------------------------------
 
   electronApp.setAppUserModelId('com.electron')
@@ -209,13 +211,8 @@ async function startApplication(): Promise<void> {
     optimizer.watchWindowShortcuts(window)
   })
 
-  // Development IPC test.
-  ipcMain.on('ping', () => {
-    console.log('pong')
-  })
-
   // ------------------------------------------------
-  // 6. Create the main application window
+  // 5. Create the main application window
   // ------------------------------------------------
 
   createWindow(db)

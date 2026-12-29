@@ -20,7 +20,7 @@ request(legacy)
 request({ kind: 'manual' })
 request({ kind: 'automatic' })
 request({ kind: 'safety' })
-request({ kind: 'upgrade', schemaVersion: 12 })
+request({ kind: 'upgrade', schemaVersion: metadata.schemaVersion })
 result({ ok: true, data: metadata })
 result({ ok: false, code: 'INSUFFICIENT_SPACE' })
 if (preview.ok) {
@@ -47,4 +47,4 @@ restore({ ok: true, data: { backupId: 'a', status: 'staged', restartRequired: tr
 // @ts-expect-error A completed restore requires a completion timestamp.
 restore({ ok: true, data: { backupId: 'a', safetyBackupId: 'b', status: 'completed' } })
 // @ts-expect-error Renderer cannot initiate upgrade backups.
-void bridge.createManualBackup({ kind: 'upgrade', schemaVersion: 12 })
+void bridge.createManualBackup({ kind: 'upgrade', schemaVersion: metadata.schemaVersion })

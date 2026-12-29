@@ -1,3 +1,4 @@
+import { CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -18,10 +19,10 @@ function fixture(t) {
   const history = createBackupHistory(paths, parseMetadata)
   function pair(kind = 'manual', day = 1) {
     const date = new Date(Date.UTC(2026, 11, day, 10, 30, 0, 123))
-    const files = paths.newBackup({ kind, schemaVersion: 12 }, date)
+    const files = paths.newBackup({ kind, schemaVersion: currentSchema }, date)
     const id = basename(files.database).slice(-39,-3)
     const meta = { id, kind, formatVersion:1, application:'aura-pos', createdAt:date.toISOString(),
-      appVersion:'1.0.0', schemaVersion:12, sizeBytes:4, sha256:'a'.repeat(64) }
+      appVersion:'1.0.0', schemaVersion:currentSchema, sizeBytes:4, sha256:'a'.repeat(64) }
     writeFileSync(files.database,'demo')
     writeFileSync(files.metadata, JSON.stringify(meta))
     return { ...files, meta }
@@ -47,7 +48,7 @@ test('real SQLite snapshot is discoverable through the service and CLI without o
   const db = new DatabaseSync(source)
   let result
   try {
-    db.exec('CREATE TABLE items(id INTEGER); PRAGMA user_version=12')
+    db.exec('CREATE TABLE items(id INTEGER); PRAGMA user_version=' + currentSchema)
     result = await createBackupService(db,paths,'1.0.0').createBackup({kind:'manual'})
   } finally { db.close() }
   rmSync(source)

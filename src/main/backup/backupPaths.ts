@@ -26,6 +26,7 @@ export function createBackupPaths(userDataPath: string) {
   const recovery = join(root, 'recovery')
   const logs = join(root, 'logs')
   const staging = join(recovery, 'staging')
+  const validation = join(recovery, 'validation')
   const directories = Object.freeze({
     manual: join(backups, 'manual'),
     automatic: join(backups, 'automatic'),
@@ -35,7 +36,7 @@ export function createBackupPaths(userDataPath: string) {
 
   function ensureDirectories(): void {
     mkdirSync(root, { recursive: true, mode: 0o700 })
-    for (const path of [backups, ...Object.values(directories), recovery, staging, logs]) {
+    for (const path of [backups, ...Object.values(directories), recovery, staging, validation, logs]) {
       ensureDirectory(path)
     }
   }
@@ -77,6 +78,7 @@ export function createBackupPaths(userDataPath: string) {
   return {
     directories,
     staging,
+    validation,
     restoreState: join(recovery, 'restore-state.json'),
     backupLog: join(logs, 'backup.log'),
     ensureDirectories,

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   closeSync, constants, copyFileSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, readdirSync, readSync, renameSync, rmSync
+  openSync, readFileSync, readdirSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -236,9 +236,62 @@ function run(paths: Paths, migrate: Migrate): Action {
   return action
 }
 
+// Only these files can be produced by an isolated read-only SQLite check.
+// A linked directory, nested folder, extra file or shared inode is never disposable.
+function validationFiles(dir: string): string[] {
+  directory(dir)
+  const names = readdirSync(dir)
+  for (const name of names) {
+    if (!/^snapshot\.db(?:-wal|-shm|-journal)?$/.test(name)) block('INVALID_STATE')
+    regular(join(dir, name))
+  }
+  return names
+}
+
+function recoverValidation(paths: Paths): void {
+  const recovery = dirname(paths.restoreState)
+  // Older versions left anonymous mkdtemp directories beside restore work.
+  // Preserve them intact in unique folders. Never recursively delete staging.
+  for (const name of readdirSync(paths.staging)) {
+    if (!/^validate-[A-Za-z0-9]{6}$/.test(name)) continue
+    const dir = join(paths.staging, name)
+    validationFiles(dir)
+    const archive = mkdtempSync(join(recovery, 'abandoned-validation-'))
+    renameSync(dir, join(archive, 'work'))
+  }
+
+  // Validation scratch is independent of restore. Reap only known dead jobs.
+  if (!present(paths.validation)) return
+  directory(paths.validation)
+  for (const name of readdirSync(paths.validation)) {
+    const match = /^validate-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/.exec(name)
+    if (!match) continue
+    const pid = Number(match[1])
+    if (pid > 0x7fffffff || pid === process.pid) continue
+    try {
+      process.kill(pid, 0) // Existence probe only. No signal is delivered.
+      continue
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
+    }
+    const dir = join(paths.validation, name)
+    try {
+      const files = validationFiles(dir)
+      for (const file of files) unlinkSync(join(dir, file))
+      rmdirSync(dir)
+    } catch {
+      // Preserve ambiguous or locked scratch work. It cannot block a restore.
+      console.warn('Skipped cleanup of a validation workspace')
+    }
+  }
+}
+
 export function recoverBeforeStartup(paths: Paths, migrate: Migrate): StartupRecoveryResult {
-  try { return { ok:true, action:run(paths,migrate) } }
-  catch (error) {
+  try {
+    const action = run(paths, migrate)
+    recoverValidation(paths)
+    return { ok:true, action }
+  } catch (error) {
     return { ok:false, code:'RECOVERY_REQUIRED',
       reason:error instanceof Blocked ? error.reason : 'STORAGE_ERROR' }
   }

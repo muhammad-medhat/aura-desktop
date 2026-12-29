@@ -35,13 +35,24 @@ if (!process.versions.electron) {
   setTimeout(()=>fail(Error('Native smoke test timeout')),60000).unref()
   app.once('browser-window-created',(_,win)=>{
     const wc = win.webContents
+    wc.once('preload-error', (_event, _file, err) => fail(err))
     wc.once('did-finish-load',async()=>{
       try {
         assert.equal(app.getPath('userData'),profile)
         assert.ok(fs.statSync(file).size>0)
         assert.equal(wc.getURL().split('#')[0],pathToFileURL(path.resolve('out/renderer/index.html')).href)
+        assert.equal(app.commandLine.hasSwitch('no-sandbox'), false, 'Sandbox disabled by launch arguments')
+        const pid = wc.getOSProcessId()
+        assert.ok(pid > 0 && pid !== process.pid, 'Expected a separate renderer process')
+        const renderer = app.getAppMetrics().find(item => item.pid === pid)
+        assert.ok(renderer, 'Renderer process missing from Electron metrics')
+        if (process.platform === 'win32' || process.platform === 'darwin') {
+          assert.equal(renderer.sandboxed, true, 'OS renderer sandbox was not confirmed')
+          console.log('PASS OS renderer sandbox')
+        }
         const check = await wc.executeJavaScript('('+exercise.toString()+')()')
         assert.equal(check,'ok')
+        console.log('PASS isolated preload and dedicated bridges')
         const dir = path.join(profile,'backups','manual')
         for (const ext of ['.db','.json']) assert.equal(fs.readdirSync(dir).filter(n=>n.endsWith(ext)).length,1)
         fs.writeFileSync(path.join(root,'passed'),'ok',{flag:'wx'})
@@ -54,7 +65,18 @@ if (!process.versions.electron) {
 async function exercise() {
   const a=window.auraBackup, setup=window.auraSetup
   const expect=(value,label)=>{if(!value) throw Error('Native check failed: '+label)}
-  expect(a && setup && !a.invoke && !a.applyRetention && !window.require,'bridge')
+  for (const key of ['electron','api','require','ipcRenderer','process']) {
+    expect(!(key in window),'unexpected global ' + key)
+  }
+  function methods(bridge,names) {
+    expect(bridge && Object.keys(bridge).sort().join(',')===names.sort().join(','),'bridge methods')
+    expect(names.every(key=>typeof bridge[key]==='function'),'bridge method types')
+  }
+  methods(window.auraEdition,['getInfo'])
+  methods(setup,['getStartupState','completeSetup'])
+  methods(a,['unlock','lock','listBackups','getHistory','createManualBackup','previewRestore',
+    'restoreBackup','getSchedule','setSchedule','previewRetention'])
+  expect((await window.auraEdition.getInfo()).edition==='standard','edition bridge')
   expect((await a.listBackups()).code==='FORBIDDEN','locked')
   expect((await setup.getStartupState()).state?.screen==='setup','empty fixture')
   const password=crypto.randomUUID()

@@ -6,12 +6,12 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, copyFileSync } from 'node:fs'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { createBackupService } from '../src/main/backup/backupService.ts'
 import { createBackupValidator } from '../src/main/backup/backupValidation.ts'
 
-async function fixture(t, version = 12, kind = 'manual') {
+async function fixture(t, version = currentSchema, kind = 'manual') {
   const root = mkdtempSync(join(tmpdir(), 'aura-validation-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const paths = createBackupPaths(join(root, 'aura-pos'))
@@ -46,10 +46,10 @@ async function fixture(t, version = 12, kind = 'manual') {
   return { root, paths, validate, meta, save, edit, resign, file, json }
 }
 
-test('valid v12 backup and CLI preserve both originals', async t => {
+test('valid current backup and CLI preserve both originals', async t => {
   const { root, validate, meta, file, json } = await fixture(t)
   const original = [file,json].map(f => readFileSync(f))
-  assert.deepEqual(await validate(), { ok:true, data:{backup:meta,currentSchemaVersion:12,requiresMigration:false} })
+  assert.deepEqual(await validate(), { ok:true, data:{backup:meta,currentSchemaVersion:currentSchema,requiresMigration:false} })
   const output = execFileSync(process.execPath, ['scripts/aura-validate-backup.mjs',meta.id],
     { env:{ ...process.env, APPDATA:root }, encoding:'utf8' })
   assert.match(output, /foreignKeys/)
@@ -106,9 +106,9 @@ test('malformed database fails even with a matching digest', async t => {
 
 test('future versions and mismatched user_version fail', async t => {
   const {validate,save,edit} = await fixture(t)
-  save({schemaVersion:13})
+  save({schemaVersion:currentSchema + 1})
   assert.equal((await validate()).code,'INCOMPATIBLE_SCHEMA')
-  edit('PRAGMA user_version=11')
+  edit('PRAGMA user_version=' + (currentSchema - 1))
   assert.equal((await validate()).code,'INCOMPATIBLE_SCHEMA')
 })
 

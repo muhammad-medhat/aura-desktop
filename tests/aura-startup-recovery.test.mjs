@@ -7,14 +7,14 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { createBackupService } from '../src/main/backup/backupService.ts'
 import { recoverBeforeStartup } from '../src/main/backup/startupRecovery.ts'
 
 function migrate(db) {
   for (const m of migrations) db.exec(m.sql)
-  db.exec('PRAGMA user_version=12')
+  db.exec('PRAGMA user_version=' + currentSchema)
 }
 function seed(file,value) {
   const db = new DatabaseSync(file)
@@ -40,7 +40,7 @@ function fixture(t) {
 function interrupted(t) {
   const f=fixture(t)
   const state={formatVersion:1,operationId:randomUUID(),backupId:randomUUID(),safetyBackupId:randomUUID(),
-    phase:'replaced',schemaVersion:12}
+    phase:'replaced',schemaVersion:currentSchema}
   const work=join(f.paths.staging,'restore-'+state.operationId)
   fs.mkdirSync(work)
   const original=join(work,'original.db')
@@ -129,7 +129,7 @@ test('preparing phase never promotes staged data',t=>{
   seed(live,'today')
   const before=hash(live)
   const state={formatVersion:1,operationId:randomUUID(),backupId:randomUUID(),safetyBackupId:'',
-    phase:'preparing',originalHash:'',candidateHash:'',schemaVersion:12}
+    phase:'preparing',originalHash:'',candidateHash:'',schemaVersion:currentSchema}
   fs.writeFileSync(paths.restoreState,JSON.stringify(state))
   assert.equal(run().action,'original-preserved')
   assert.equal(hash(live),before)
@@ -192,7 +192,7 @@ test('matching checksum cannot authorize an invalid SQLite file',t=>{
 })
 test('schema mismatch blocks startup',t=>{
   const {run,state,save}=interrupted(t)
-  state.schemaVersion=13
+  state.schemaVersion=currentSchema + 1
   save()
   assert.equal(run().reason,'SCHEMA_MISMATCH')
 })

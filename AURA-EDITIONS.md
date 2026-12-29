@@ -11,7 +11,7 @@ No database migration or npm package is needed. Keep one schema in both editions
 import { registerEditionIpc } from './editionIpc'
 ```
 
-Inside your existing app.whenReady().then callback call registerEditionIpc() once before the first createWindow(). Keep existing database startup code. Do not register handlers inside createWindow.
+In `createWindow`, call `registerEditionIpc(mainWindow, expectedPage)` once before loading React. Use the exact development URL or local HTML file URL chosen by main. Closing the window removes the handler.
 
 2. In src/preload/index.ts add this top-level import. Keep contextIsolation enabled and nodeIntegration disabled in BrowserWindow.
 
@@ -80,13 +80,7 @@ const showPurchases = can('purchases')
 </FeatureGate>
 ```
 
-In main, register each protected IPC handler through handleFeature. Example for a future module in src/main, once listPurchases exists.
-
-```ts
-import { handleFeature } from './editionIpc'
-
-handleFeature('purchases:list', 'purchases', () => listPurchases())
-```
+For each new channel, bind the main handler to its window and verify the sender, main frame and expected page before processing a request. Remove the handler when its window closes.
 
 Expose only specific methods via preload. Never expose raw invoke, SQL or an edition setter. Validate the sender, input and user permissions separately. Use access.requireFeature('purchases') in services also called outside IPC. Do not accept the feature key from the renderer. Restrict manual stock changes to their allowed movement types.
 

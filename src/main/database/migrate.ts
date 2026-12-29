@@ -1,15 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { rolesUsersMigration } from './migrations/002-roles-users'
-import { categoriesUnitsMigration } from './migrations/003-categories-units'
-import { productsVariantsMigration } from './migrations/004-products-variants'
-import { stockMovementsMigration } from './migrations/005-stock-movements'
-import { salesMigration } from './migrations/006-sales'
-import { purchasesMigration } from './migrations/007-purchases'
-import { expensesMigration } from './migrations/008-expenses'
-import { defaultRolesMigration } from './migrations/009-default-roles'
-import { defaultUnitsMigration } from './migrations/010-default-units'
-import { defaultSettingsMigration } from './migrations/011-default-settings'
-import { defaultExpenseCategoriesMigration } from './migrations/012-default-expense-categories'
+import { rolesUsersMigration } from './migrations/002-roles-users.ts'
+import { categoriesUnitsMigration } from './migrations/003-categories-units.ts'
+import { productsVariantsMigration } from './migrations/004-products-variants.ts'
+import { stockMovementsMigration } from './migrations/005-stock-movements.ts'
+import { salesMigration } from './migrations/006-sales.ts'
+import { purchasesMigration } from './migrations/007-purchases.ts'
+import { expensesMigration } from './migrations/008-expenses.ts'
+import { defaultRolesMigration } from './migrations/009-default-roles.ts'
+import { defaultUnitsMigration } from './migrations/010-default-units.ts'
+import { defaultSettingsMigration } from './migrations/011-default-settings.ts'
+import { defaultExpenseCategoriesMigration } from './migrations/012-default-expense-categories.ts'
+import { saleVariantSnapshotMigration } from './migrations/013-sale-variant-snapshot.ts'
 
 interface Migration {
   version: number
@@ -17,9 +18,20 @@ interface Migration {
   sql: string
 }
 
+// Node scripts import this same module. Keep it free of Electron and database side effects.
+function defineMigrations(entries: readonly Migration[]): readonly Migration[] {
+  if (!entries.length) throw new Error('Missing database migrations')
+  return Object.freeze(entries.map((entry, index) => {
+    if (entry.version !== index + 1 || !entry.name.trim() || !entry.sql.trim()) {
+      throw new Error('Expected a named, nonempty migration at version ' + (index + 1))
+    }
+    return Object.freeze({ ...entry })
+  }))
+}
+
 // Append new versions here.
 // Never edit a migration already shipped.
-const migrations: readonly Migration[] = [
+const migrations = defineMigrations([
   {
     version: 1,
     name: 'Create shop settings',
@@ -40,16 +52,16 @@ const migrations: readonly Migration[] = [
   defaultRolesMigration,
   defaultUnitsMigration,
   defaultSettingsMigration,
-  defaultExpenseCategoriesMigration
-]
+  defaultExpenseCategoriesMigration,
+  saleVariantSnapshotMigration
+])
+
+// A validated sequence starts at 1 with no gaps, so its length is the target version.
+// A backup's actual version still comes from its own PRAGMA user_version.
+export const CURRENT_SCHEMA_VERSION = migrations.length
+export { migrations as backupMigrations }
 
 export function runMigrations(db: DatabaseSync): void {
-  for (const [index, migration] of migrations.entries()) {
-    if (migration.version !== index + 1) {
-      throw new Error('Migration versions must start at 1 and be consecutive')
-    }
-  }
-
   db.exec('BEGIN IMMEDIATE')
 
   try {
@@ -60,7 +72,7 @@ export function runMigrations(db: DatabaseSync): void {
       throw new Error('Invalid database schema version')
     }
 
-    if (current > migrations.length) {
+    if (current > CURRENT_SCHEMA_VERSION) {
       throw new Error('This database requires a newer version of Aura POS')
     }
 
@@ -80,7 +92,7 @@ export function runMigrations(db: DatabaseSync): void {
 
     db.exec('COMMIT')
 
-    console.log(`Database schema version: ${migrations.length}`)
+    console.log(`Database schema version: ${CURRENT_SCHEMA_VERSION}`)
     console.log(`Migrations applied: ${pending.length}`)
   } catch (error) {
     if (db.isTransaction) {
@@ -90,4 +102,3 @@ export function runMigrations(db: DatabaseSync): void {
     throw error
   }
 }
-export { migrations as backupMigrations }

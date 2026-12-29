@@ -4,7 +4,7 @@ import type { EditionBridge, EditionInfo, Feature } from '../../../shared/editio
 
 declare global {
   interface Window {
-    auraEdition: EditionBridge
+    readonly auraEdition: EditionBridge
   }
 }
 

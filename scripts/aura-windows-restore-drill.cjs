@@ -1,4 +1,4 @@
-// Aura POS v12. Launch with Node from the project root. No database path arguments.
+// Aura POS. Launch with Node from the project root. No database path arguments.
 'use strict'
 const fs = require('node:fs')
 const path = require('node:path')
@@ -39,7 +39,10 @@ function database(file,write,fn) {
   const db = new (require('node:sqlite').DatabaseSync)(file,{readOnly:!write})
   try {
     db.exec('PRAGMA foreign_keys=ON')
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version,12)
+    // This runs only in the parent Node process. The built Electron child uses its own bundle.
+    const { CURRENT_SCHEMA_VERSION } = require('./aura-validation-migrations.mjs')
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, CURRENT_SCHEMA_VERSION,
+      'Unexpected schema version. Rebuild Aura POS before running this drill.')
     assert.equal(db.prepare('SELECT count(*) AS n FROM users').get().n,1)
     assert.equal(db.prepare('SELECT username FROM users WHERE id=1 AND is_active=1').get()?.username,username)
     fn(db)

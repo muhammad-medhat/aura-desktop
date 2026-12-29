@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { migrations } from '../scripts/aura-validation-migrations.mjs'
+import { migrations, CURRENT_SCHEMA_VERSION as currentSchema } from '../scripts/aura-validation-migrations.mjs'
 import { createBackupPaths } from '../src/main/backup/backupPaths.ts'
 import { createBackupService } from '../src/main/backup/backupService.ts'
 import { createBackupValidator } from '../src/main/backup/backupValidation.ts'
@@ -36,14 +36,14 @@ function read(file) {
     }
   } finally { db.close() }
 }
-async function fixture(t,{version=12,admin=true,wal=true}={}) {
+async function fixture(t,{version=currentSchema,admin=true,wal=true}={}) {
   const root = fs.mkdtempSync(join(tmpdir(),'aura-restore-'))
   t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:3}))
   const paths = createBackupPaths(root)
   paths.ensureDirectories()
   fs.mkdirSync(join(root,'database'))
   const live = join(root,'database','aura-pos.db')
-  seed(live,12,'current',true,wal)
+  seed(live,currentSchema,'current',true,wal)
   const file = join(root,'sample.db')
   seed(file,version,'previous',admin)
   const db = new DatabaseSync(file)
@@ -73,7 +73,7 @@ for (const wal of [true,false]) {
     const result=await restore()
     assert.equal(result.ok,true,JSON.stringify(result))
     assert.equal(result.data.status,'completed')
-    assert.deepEqual(read(live),{value:'previous',schema:12,journal:wal?'wal':'delete',integrity:'ok'})
+    assert.deepEqual(read(live),{value:'previous',schema:currentSchema,journal:wal?'wal':'delete',integrity:'ok'})
     const safetyId=result.data.safetyBackupId
     assert.equal((await service.previewRestore(safetyId)).ok,true)
     const safety=join(paths.directories.safety,fs.readdirSync(paths.directories.safety).find(n=>n.endsWith(safetyId+'.db')))
@@ -86,7 +86,7 @@ for (const wal of [true,false]) {
 test('migration changes the staged database only',async t=>{
   const {restore,live,manual,clean}=await fixture(t,{version:11})
   assert.equal((await restore()).ok,true)
-  assert.equal(read(live).schema,12)
+  assert.equal(read(live).schema,currentSchema)
   assert.equal(read(manual).schema,11)
   clean()
 })

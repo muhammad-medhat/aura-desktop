@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { copyFile, lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
@@ -165,9 +165,16 @@ export function createBackupValidator(paths: Paths, migrations: readonly Migrati
       const { database, metadata } = await resolvePair(paths, id)
       const definition = expected.get(metadata.schemaVersion)
       if (!definition) fail('INCOMPATIBLE_SCHEMA')
-      await checkDirectory(dirname(paths.staging))
-      await checkDirectory(paths.staging)
-      const dir = await mkdtemp(join(paths.staging, 'validate-'))
+      // The standalone CLI can run before the first launch after an upgrade.
+      await checkDirectory(dirname(paths.validation))
+      try {
+        await mkdir(paths.validation, { mode: 0o700 })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      }
+      await checkDirectory(paths.validation)
+      // Never borrow restore staging. A PID protects live CLI jobs during startup.
+      const dir = await mkdtemp(join(paths.validation, 'validate-' + process.pid + '-'))
       try {
         // Hash and inspect the same isolated copy, away from sibling WAL/journal files.
         const file = join(dir, 'snapshot.db')
