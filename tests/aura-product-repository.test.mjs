@@ -102,3 +102,27 @@ test('zero stock is returned and read preserves caller transaction',t=>{
   const repo=createProductRepository(db,()=>true)
   db.exec('BEGIN'); assert.equal(repo.getInventoryBalance(v.id).data.quantityScaled,0); assert.equal(db.isTransaction,true); db.exec('ROLLBACK')
 })
+
+function editDraft(p) {
+  return {nameAr:p.nameAr,nameEn:p.nameEn,categoryId:p.categoryId,kind:'simple',variants:p.variants.map(({id,nameAr,nameEn,sku,barcode,costMinor,priceMinor,lowStockThresholdScaled})=>({id,nameAr,nameEn,sku,barcode,costMinor,priceMinor,lowStockThresholdScaled}))}
+}
+test('edit price and SKU preserves stock and rejects stale snapshot',t=>{
+  const {db,draft,create}=fixture(t); const p=create(draft).data; const repo=createProductRepository(db,()=>true)
+  const values=editDraft(p); values.variants[0].priceMinor=2000; values.variants[0].sku='NEW'
+  const r=repo.saveProduct({mode:'edit',expected:p,values},1); assert.equal(r.ok,true,JSON.stringify(r)); assert.equal(r.data.variants[0].priceMinor,2000)
+  assert.equal(repo.getInventoryBalance(p.variants[0].id).data.quantityScaled,10)
+  assert.deepEqual(repo.saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'STALE_RECORD'})
+})
+test('convert simple to variable and add opening stock',t=>{
+  const {db,draft,variant,create}=fixture(t); const p=create(draft).data; const repo=createProductRepository(db,()=>true)
+  const values=editDraft(p); values.kind='variable'; values.variants[0].nameEn='Gold'; values.variants.push({...variant,nameEn:'Silver',openingQuantityScaled:4})
+  const r=repo.saveProduct({mode:'edit',expected:p,values},1); assert.equal(r.ok,true,JSON.stringify(r)); assert.equal(r.data.variants.length,2); assert.equal(repo.getInventoryBalance(r.data.variants[1].id).data.quantityScaled,4)
+})
+test('duplicate identifier rolls back product edit',t=>{
+  const {db,draft,variant,create}=fixture(t); const p=create(draft).data; create({...draft,variants:[{...variant,sku:'OTHER',barcode:'001'}]}); const repo=createProductRepository(db,()=>true)
+  const values=editDraft(p); values.nameEn='Changed'; values.variants[0].sku='other'; assert.deepEqual(repo.saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'DUPLICATE_SKU'}); values.variants[0].sku='NEW'; values.variants[0].barcode='001'; assert.deepEqual(repo.saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'DUPLICATE_BARCODE'}); assert.deepEqual(repo.getProduct(p.id).data,p)
+})
+test('edit rejects unit changes and unauthorized writes',t=>{
+  const {db,draft,create}=fixture(t); const p=create(draft).data; const values=editDraft(p); values.variants[0].unitId=1
+  assert.deepEqual(createProductRepository(db,()=>true).saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'INVALID_INPUT'}); assert.deepEqual(createProductRepository(db,()=>false).saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'FORBIDDEN'})
+})

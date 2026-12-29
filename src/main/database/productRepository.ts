@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance } from '../../shared/catalog'
+import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance, SaveProductInput } from '../../shared/catalog'
 
 class ProductError extends Error {
   readonly code: CatalogError
@@ -178,5 +178,91 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
       return {variantId:number(r.variant_id,1),sku:text(r.sku),unitCode:text(r.unit_code),decimalPlaces,quantityScaled:number(r.quantity_scaled),lowStockThresholdScaled:number(r.low_stock_threshold_scaled),isLowStock:flag(r.is_low_stock)}
     })
   }
-  return {createProduct,listProducts,getProduct,getVariant,getInventoryBalance}
+  // Compare the entire catalog snapshot under the same write lock as the update.
+  function saveProduct(input: SaveProductInput, actorId: number): CatalogResult<ProductDetail> {
+    return read(() => {
+      if (input?.mode === 'create') {
+        record(input,['mode','values'])
+        const result = createProduct(input.values,actorId)
+        if (!result.ok) fail(result.code)
+        return result.data
+      }
+      record(input,['mode','expected','values'])
+      if (input.mode !== 'edit') fail('INVALID_INPUT')
+      if (db.isTransaction) fail('BUSY')
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (authorizeWrite() !== true) { db.exec('COMMIT'); fail('FORBIDDEN') }
+        if (!integer(actorId,1) || !db.prepare('SELECT id FROM users WHERE id=? AND is_active=1').get(actorId)) fail('FORBIDDEN')
+        const {expected,values} = input
+        const productKeys = ['id','nameAr','nameEn','categoryId','active','createdAt','variants'] as const
+        const variantKeys = ['id','productId','unitId','nameAr','nameEn','sku','barcode','costMinor','priceMinor','lowStockThresholdScaled','active','createdAt'] as const
+        record(expected,[...productKeys])
+        const currentResult = getProduct(expected.id)
+        if (!currentResult.ok) fail(currentResult.code)
+        const current = currentResult.data
+        if (!Array.isArray(expected.variants) || expected.variants.length > 100) fail('INVALID_INPUT')
+        for (const v of expected.variants) record(v,[...variantKeys])
+        if (productKeys.some(k => k !== 'variants' && expected[k] !== current[k]) ||
+            expected.variants.length !== current.variants.length || current.variants.some(v => {
+              const e = expected.variants.find(x => x.id === v.id)
+              return !e || variantKeys.some(k => e[k] !== v[k])
+            })) fail('STALE_RECORD')
+        record(values,['nameAr','nameEn','categoryId','kind','variants'])
+        const ar = nullable(values.nameAr), en = nullable(values.nameEn)
+        if (!ar && !en) fail('INVALID_INPUT')
+        const {categoryId,kind,variants} = values
+        if (categoryId !== null) {
+          if (!integer(categoryId,1)) fail('INVALID_INPUT')
+          const category = db.prepare('SELECT is_active FROM categories WHERE id=?').get(categoryId)
+          if (!category) fail('NOT_FOUND')
+          if (category.is_active !== 1 && categoryId !== current.categoryId) fail('INACTIVE')
+        }
+        if (!Array.isArray(variants) || variants.length < 1 || variants.length > 100 ||
+            (kind !== 'simple' && kind !== 'variable') || (kind === 'simple' && variants.length !== 1)) fail('INVALID_INPUT')
+        const seen = new Set<number>()
+        db.prepare('UPDATE products SET name_ar=?,name_en=?,category_id=? WHERE id=?').run(ar,en,categoryId,current.id)
+        for (const v of variants) {
+          if (!v || typeof v !== 'object') fail('INVALID_INPUT')
+          const existing = Object.hasOwn(v,'id')
+          const fields = ['nameAr','nameEn','sku','barcode','costMinor','priceMinor','lowStockThresholdScaled']
+          record(v,[...fields,existing?'id':'unitId'],existing?[]:['openingQuantityScaled'])
+          const va = nullable(v.nameAr), ve = nullable(v.nameEn)
+          if (kind === 'simple' ? va !== null || ve !== null : !va && !ve) fail('INVALID_INPUT')
+          const {costMinor,priceMinor,lowStockThresholdScaled} = v
+          if (!integer(costMinor) || !integer(priceMinor) || !integer(lowStockThresholdScaled)) fail('INVALID_INPUT')
+          const old = existing ? current.variants.find(x => x.id === v.id) : undefined
+          if (existing && (!integer(v.id,1) || !old || seen.has(v.id))) fail('INVALID_INPUT')
+          if (old) seen.add(old.id)
+          let sku = clean(v.sku)
+          if (!sku && old) fail('INVALID_INPUT')
+          if (!sku) { do { sku = 'SKU-' + randomUUID().toUpperCase() } while (db.prepare('SELECT id FROM product_variants WHERE sku=?').get(sku)) }
+          const barcode = nullable(v.barcode)
+          if (db.prepare('SELECT id FROM product_variants WHERE sku=? AND id<>?').get(sku,old?.id ?? 0)) fail('DUPLICATE_SKU')
+          if (barcode !== null && db.prepare('SELECT id FROM product_variants WHERE barcode=? AND id<>?').get(barcode,old?.id ?? 0)) fail('DUPLICATE_BARCODE')
+          if (old) {
+            db.prepare('UPDATE product_variants SET name_ar=?,name_en=?,sku=?,barcode=?,cost_minor=?,price_minor=?,low_stock_threshold_scaled=? WHERE id=?').run(va,ve,sku,barcode,costMinor,priceMinor,lowStockThresholdScaled,old.id)
+          } else {
+            const unitId = v.unitId, opening = v.openingQuantityScaled === undefined ? 0 : v.openingQuantityScaled
+            if (!integer(unitId,1) || !integer(opening)) fail('INVALID_INPUT')
+            const unit = db.prepare('SELECT is_active FROM units WHERE id=?').get(unitId)
+            if (!unit) fail('NOT_FOUND')
+            if (unit.is_active !== 1) fail('INACTIVE')
+            const row = db.prepare('INSERT INTO product_variants(product_id,unit_id,name_ar,name_en,sku,barcode,cost_minor,price_minor,low_stock_threshold_scaled) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id').get(current.id,unitId,va,ve,sku,barcode,costMinor,priceMinor,lowStockThresholdScaled)
+            if (!row || !integer(row.id,1)) fail('FAILED')
+            if (opening > 0) db.prepare("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled) VALUES(?,?,'opening',?)").run(row.id,actorId,opening)
+          }
+        }
+        if (seen.size !== current.variants.length) fail('INVALID_INPUT')
+        const result = getProduct(current.id)
+        if (!result.ok) fail(result.code)
+        db.exec('COMMIT')
+        return result.data
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK')
+        throw error
+      }
+    })
+  }
+  return {createProduct,saveProduct,listProducts,getProduct,getVariant,getInventoryBalance}
 }
