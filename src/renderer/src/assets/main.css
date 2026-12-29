@@ -384,3 +384,13 @@ body,
     animation: none !important;
   }
 }
+
+/* Keep the lock and logout controls accessible on compact shop displays. */
+@media (max-width: 1120px) {
+  .app-header { padding-inline: 12px; gap: 8px; }
+  .app-header .header-actions, .app-header .header-start, .app-header .header-user { gap: 8px; }
+  .app-header .header-user { padding-inline-start: 8px; }
+  .app-header .header-user > svg, .app-header .language-switcher span { display: none; }
+  .app-header .header-start, .app-header h2 { min-width: 0; }
+  .app-header h2 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}

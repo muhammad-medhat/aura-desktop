@@ -14,13 +14,26 @@ export function registerSetupIpc(mainWindow: BrowserWindow, db: DatabaseSync): v
   const expected = dev || pathToFileURL(join(__dirname, '../renderer/index.html')).href
   const owner = mainWindow.webContents
   function trusted(event: IpcMainInvokeEvent): boolean {
-    if (owner.isDestroyed() || event.sender !== owner) return false
-    const frame = event.senderFrame
-    return !!frame && frame === owner.mainFrame && allowedPage(frame.url, expected)
+    try {
+      if (owner.isDestroyed() || event.sender !== owner) return false
+      const frame = event.senderFrame
+      return !!frame && !frame.detached && frame === owner.mainFrame &&
+        allowedPage(frame.url, expected) && allowedPage(owner.getURL(), expected)
+    } catch { return false }
   }
   const admins = createAdminRepository(db, passwords)
   const startup = createFirstRunService(db, admins)
-  const handlers = createSetupHandlers(trusted, startup.getStartupState, admins)
+  // Only the two public display names are needed before login.
+  const handlers = createSetupHandlers(trusted, () => {
+    const state = startup.getStartupState()
+    if (state.screen !== 'login') return state
+    const read = db.prepare('SELECT value FROM settings WHERE key = ?')
+    function name(key: string): string {
+      const value = read.get(key)?.value
+      return typeof value === 'string' ? value.trim().slice(0, 150) : ''
+    }
+    return { screen: 'login', storeNameAr: name('store.name_ar'), storeNameEn: name('store.name_en') }
+  }, admins)
 
   ipcMain.handle('aura:setup:state', handlers.getStartupState)
   ipcMain.handle('aura:setup:complete', handlers.completeSetup)

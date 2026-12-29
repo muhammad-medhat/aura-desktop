@@ -1,0 +1,88 @@
+.aura-login {
+  --ink: #102e2b;
+  --sub: #576a70;
+  --action: #086453;
+  --on-action: white;
+  --line: #d3dedc;
+  --bg: #fff;
+  --badge: #e4f7f0;
+  --alert: #b03635;
+  color: var(--ink);
+  background: var(--bg);
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: 52% 48%;
+  font-family: 'Segoe UI', Arial, sans-serif;
+  line-height: 1.5;
+}
+[data-theme='dark'] .aura-login {
+  --ink: #f2f9f8;
+  --sub: #acbfc5;
+  --action: #71e5c6;
+  --on-action: #052e28;
+  --line: #354951;
+  --bg: #101e27;
+  --badge: #193d3b;
+  --alert: #ffaba7;
+}
+.aura-login:lang(ar) {font-family:'Segoe UI',Tahoma,'Noto Sans Arabic',Arial,sans-serif}
+.al-pane {display:flex;flex-direction:column;min-width:0;overflow:auto;padding:clamp(22px,4vh,42px) 8%}
+.aura-login button {display:inline-flex;align-items:center;justify-content:center;gap:9px;background:none;color:inherit;border:0;line-height:1.4}
+.aura-login button:focus-visible,.al-remember input:focus-visible {outline:3px solid var(--action);outline-offset:3px}
+.al-tools {display:flex;gap:10px;align-self:flex-start;margin-inline-start:-5%;margin-bottom:16px}
+.al-tools button {border-radius:10px;border:1px solid var(--line);height:39px;min-width:39px;padding:0 12px;font-size:14px;font-weight:500}
+.al-tools button:last-child {padding:0}
+.al-tools button:hover,.al-field button:hover {background:var(--badge);color:var(--action)}
+.al-body {margin:auto;width:min(100%,406px);padding-block:8px 5vh}
+.al-shop {display:flex;align-items:center;gap:12px;color:var(--action);font-weight:700;font-size:18px}
+.al-shop bdi {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.al-shop span,.al-shop img {width:44px;height:44px;flex:none;object-fit:contain;border-radius:13px}
+.al-shop span {background:var(--badge);display:grid;place-items:center}
+.al-body h1 {font-size:clamp(31px,2.9vw,42px);margin:24px 0 4px;line-height:1.45;font-weight:700}
+.al-body h1:lang(en),.al-art h2:lang(en) {letter-spacing:-1.2px}
+.al-sub {font-size:16px;color:var(--sub);margin:0 0 30px;line-height:1.75}
+.al-body label {display:block;font-size:15px;font-weight:600;margin-bottom:9px}
+.al-field {display:flex;align-items:center;gap:11px;border:1px solid var(--line);border-radius:12px;padding-inline:15px 9px;color:var(--sub);height:54px;transition:box-shadow .15s,border-color .15s}
+.al-field + label:not(.al-remember) {margin-top:21px}
+.al-field:focus-within {border-color:var(--action);box-shadow:0 0 0 3px color-mix(in srgb,var(--action) 12%,transparent)}
+.al-field:has([aria-invalid=true]) {border-color:var(--alert)}
+.al-field input {color:var(--ink);font-size:16px;min-width:0;flex:1;background:none;border:0;outline:0;padding:0;line-height:1.8}
+.al-field input::placeholder {font-size:14px;color:var(--sub);opacity:.88}
+.al-field button {padding:8px;border-radius:8px}
+.al-body label.al-remember {display:flex;align-items:center;gap:9px;margin:19px 0 0;font-weight:400;font-size:14px;cursor:pointer;width:fit-content}
+.al-remember input {width:17px;height:17px;margin:0;accent-color:var(--action)}
+.al-body .al-primary {background:var(--action);color:var(--on-action);border-radius:12px;width:100%;min-height:54px;font-weight:650;margin-top:26px;font-size:17px;gap:13px;transition:filter .15s}
+.al-primary:hover:not(:disabled) {filter:brightness(1.1)}
+.al-change {width:100%;margin-top:16px;font-size:14px;text-decoration:underline}
+.al-note,.al-body small {display:flex;align-items:center;gap:9px;font-size:14px;margin:14px 0 0;color:var(--alert)}
+.al-note svg {flex:none}
+.al-spin {animation:al-spin 1s linear infinite}
+@keyframes al-spin {to {transform:rotate(360deg)}}
+.al-art {background:radial-gradient(ellipse at 52% 43%,#177666 0%,#0c544b 50%,#063c39 100%);position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;justify-content:center;color:white}
+.al-art:before,.al-art:after {content:'';position:absolute;width:105%;aspect-ratio:1;border-radius:50%;border:1px solid #b8ffdc1a;z-index:-1;box-shadow:0 0 0 35px #b8ffdc06,0 0 0 72px #b8ffdc05,0 0 0 110px #b8ffdc04}
+.al-art:before {top:-63%;right:-30%}
+.al-art:after {bottom:-68%;left:-26%}
+.al-brand {position:absolute;top:clamp(22px,4vh,42px);left:7%;display:flex;align-items:center;gap:11px;font:700 25px 'Segoe UI',Arial,sans-serif;letter-spacing:-1px}
+.al-poster {width:100%;text-align:center;padding:5vh 5% 0}
+.al-poster img {display:block;width:100%;max-height:51vh;max-width:610px;margin:auto;object-fit:contain}
+.al-poster h2 {font-size:clamp(23px,2.2vw,34px);line-height:1.55;margin:3.4vh 0 7px;color:white}
+.al-poster p {color:#c6eee3;margin:0;font-size:clamp(14px,1.25vw,18px);line-height:1.7}
+@media (max-height:710px) {
+  .al-pane {padding-block:14px}
+  .al-tools {margin-bottom:6px}
+  .al-body {padding-block:4px 10px}
+  .al-shop span,.al-shop img {width:37px;height:37px}
+  .al-body h1 {font-size:30px;margin:10px 0 0}
+  .al-sub {margin-bottom:14px;font-size:15px}
+  .al-body label {margin-bottom:5px}
+  .al-field {height:46px}
+  .al-field + label:not(.al-remember),.al-body label.al-remember,.al-body .al-primary {margin-top:13px}
+  .al-body .al-primary {min-height:46px}
+  .al-note {margin-top:7px}
+  .al-poster img {max-height:49vh}
+}
+@media (max-width:800px) {
+  .aura-login {grid-template-columns:100%}
+  .al-art {display:none}
+  .al-tools {margin-inline-start:0}
+}

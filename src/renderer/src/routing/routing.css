@@ -1,0 +1,30 @@
+.route-notice {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  text-align: center;
+  background: var(--background);
+  color: var(--text);
+}
+.route-notice section {
+  width: min(440px, 90vw);
+  padding: 36px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  box-shadow: var(--shadow-md);
+}
+.route-notice svg { color: var(--primary); }
+.route-notice h1 { margin: 18px 0 24px; font-size: 21px; line-height: 1.6; }
+.route-notice button {
+  padding: 11px 18px;
+  margin: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  color: var(--primary);
+  background: var(--surface-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.route-notice button:first-of-type { background: var(--primary); color: var(--surface); }
+.route-notice button:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px; }

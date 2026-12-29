@@ -9,27 +9,23 @@ import {
   Store
 } from 'lucide-react'
 
+import type { PageId } from '../routing/routes'
 import { useLanguage } from '../contexts/LanguageContext'
 
-export const navigationItems = [
-  { id: 'dashboard', icon: LayoutDashboard },
-  { id: 'pos', icon: ShoppingCart },
-  { id: 'products', icon: Package },
-  { id: 'inventory', icon: Warehouse },
-  { id: 'invoices', icon: Receipt },
-  { id: 'reports', icon: ChartColumn },
-  { id: 'settings', icon: Settings }
-] as const
-
-export type PageId = (typeof navigationItems)[number]['id']
+const icons: Record<PageId, typeof Store> = {
+  dashboard: LayoutDashboard, pos: ShoppingCart, products: Package,
+  inventory: Warehouse, invoices: Receipt, reports: ChartColumn, settings: Settings
+}
 
 interface SidebarProps {
+  allowed: readonly PageId[]
   activePage: PageId
   onNavigate: (page: PageId) => void
   isCollapsed: boolean
 }
 
 export default function Sidebar({
+  allowed,
   activePage,
   onNavigate,
   isCollapsed
@@ -48,21 +44,21 @@ export default function Sidebar({
       </div>
 
       <nav className="sidebar-nav">
-        {navigationItems.map((item) => {
-          const Icon = item.icon
+        {allowed.map((id) => {
+          const Icon = icons[id]
 
           return (
             <button
-              key={item.id}
-              className={activePage === item.id ? 'active' : ''}
-              aria-current={activePage === item.id ? 'page' : undefined}
-              aria-label={t(item.id)}
-              title={isCollapsed ? t(item.id) : undefined}
-              onClick={() => onNavigate(item.id)}
+              key={id}
+              className={activePage === id ? 'active' : ''}
+              aria-current={activePage === id ? 'page' : undefined}
+              aria-label={t(id)}
+              title={isCollapsed ? t(id) : undefined}
+              onClick={() => onNavigate(id)}
             >
               <Icon size={20} strokeWidth={1.8} aria-hidden="true" />
 
-              <span>{t(item.id)}</span>
+              <span>{t(id)}</span>
             </button>
           )
         })}

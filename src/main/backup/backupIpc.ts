@@ -52,7 +52,7 @@ function fingerprint(hash: string): string {
 }
 
 // One owner window, one short-lived authorization. No privileges live in React.
-export function registerBackupIpc(window: BrowserWindow, db: DatabaseSync): void {
+export function registerBackupIpc(window: BrowserWindow, db: DatabaseSync, restricted = () => false): () => void {
   const owner = window.webContents
   const expected = (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) ||
     pathToFileURL(join(__dirname,'../renderer/index.html')).href
@@ -89,7 +89,7 @@ export function registerBackupIpc(window: BrowserWindow, db: DatabaseSync): void
     ).get(value)
   }
   function authorized(event: Event, epoch: number): boolean {
-    if (epoch !== generation || !trusted(event) || !session) return false
+    if (!trusted(event) || restricted() || epoch !== generation || !session) return false
     if (performance.now() >= session.until || Date.now() >= session.expiresAt) {
       revoke()
       return false
@@ -117,7 +117,7 @@ export function registerBackupIpc(window: BrowserWindow, db: DatabaseSync): void
       if (++failures >= 5) retryAfter = performance.now() + 60_000
       return denied
     }
-    if (generation !== epoch || !trusted(event) || admin('id',row.id)?.password_hash !== hash) return denied
+    if (!trusted(event) || restricted() || generation !== epoch || admin('id',row.id)?.password_hash !== hash) return denied
     failures = retryAfter = 0
     const expiresAt = Date.now()+ttl
     session = {id:row.id,stamp:fingerprint(hash),until:performance.now()+ttl,expiresAt}
@@ -196,6 +196,7 @@ export function registerBackupIpc(window: BrowserWindow, db: DatabaseSync): void
       revoke()
       return {ok:true,data:null}
     }
+    if (restricted()) { revoke(); return denied }
     if (working || db.isTransaction) return busy
     const epoch = generation
     if (cmd !== 'unlock' && !authorized(event,epoch)) return denied
@@ -294,4 +295,5 @@ export function registerBackupIpc(window: BrowserWindow, db: DatabaseSync): void
     }
   })
   window.once('closed',detach)
+  return revoke
 }

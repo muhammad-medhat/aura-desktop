@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, dialog } from 'electron'
+import { app, shell, BrowserWindow, dialog, powerMonitor } from 'electron'
 import type { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,8 +8,13 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { initializeDatabase, closeDatabase } from './database/connection'
 import { runMigrations } from './database/migrate'
 
-// Edition management
-import { registerEditionIpc } from './editionIpc'
+// Authentication and edition management
+import { installSessionProtection } from './services/sessionProtection'
+import { registerAuthIpc } from './authIpc'
+import { createAuthService } from './services/authService'
+import type { AuthService } from './services/authService'
+import { createPermissionService } from './services/permissionService'
+import { access, registerEditionIpc } from './editionIpc'
 
 // Setup wizard
 import { registerSetupIpc } from './setupIpc'
@@ -30,7 +35,7 @@ if (!app.isReady()) app.enableSandbox()
 // Create application window
 // --------------------------------------------------
 
-function createWindow(db: DatabaseSync): void {
+function createWindow(db: DatabaseSync, auth: AuthService): void {
   const mainWindow = new BrowserWindow({
     title: 'Aura POS',
     width: 1280,
@@ -62,12 +67,19 @@ function createWindow(db: DatabaseSync): void {
   const expectedPage = devUrl || pathToFileURL(htmlPath).href
 
   registerEditionIpc(mainWindow, expectedPage)
+  const permissions = createPermissionService(auth, access)
+  registerAuthIpc(mainWindow, expectedPage, auth, permissions, db)
 
   // Register setup wizard IPC handlers.
   registerSetupIpc(mainWindow, db)
 
   // Register backup management IPC handlers.
-  registerBackupIpc(mainWindow, db)
+  const revokeBackup = registerBackupIpc(mainWindow, db, () => {
+    const state = auth.getStateForAuthorization()
+    // Signed-out recovery still requires the independent administrator challenge.
+    return state.status !== 'signedOut' && !permissions.can('backup.manage')
+  })
+  installSessionProtection(mainWindow, powerMonitor, auth, revokeBackup)
 
   console.log('Backup IPC registered')
 
@@ -215,12 +227,15 @@ async function startApplication(): Promise<void> {
   // 5. Create the main application window
   // ------------------------------------------------
 
-  createWindow(db)
+  // Preserve throttling across window recreation. Closing the window revokes its session.
+  const auth = createAuthService(db)
+  app.once('will-quit', () => auth.dispose())
+  createWindow(db, auth)
 
   // Recreate the window when activated on macOS.
   app.on('activate', () => {
     if (db.isOpen && BrowserWindow.getAllWindows().length === 0) {
-      createWindow(db)
+      createWindow(db, auth)
     }
   })
 }

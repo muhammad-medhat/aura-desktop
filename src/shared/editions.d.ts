@@ -5,7 +5,7 @@ export type Feature =
   | 'printing' | 'salesReturns' | 'customers' | 'reports' | 'settings'
   | 'languages' | 'themes' | 'backupRestore'
   | 'suppliers' | 'purchases' | 'supplierBalances' | 'creditSales'
-  | 'expenses' | 'advancedReports' | 'advancedPermissions'
+  | 'expenses' | 'advancedReports' | 'advancedPermissions' | 'securityAudit'
 
 export interface EditionInfo {
   readonly edition: Edition

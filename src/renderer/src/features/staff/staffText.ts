@@ -1,0 +1,42 @@
+export const staffText = {
+  en: {
+    temporary: 'Password change required',
+    title: 'Staff accounts', intro: 'Manage access for managers and cashiers.',
+    create: 'Add account', edit: 'Edit account', reset: 'Reset password', activate: 'Activate',
+    deactivate: 'Deactivate', all: 'All roles', manager: 'Manager', cashier: 'Cashier',
+    search: 'Search by name or username', active: 'Active', disabled: 'Inactive',
+    user: 'Username', name: 'Full name', role: 'Role', password: 'Temporary password',
+    confirm: 'Confirm password', cancel: 'Cancel', save: 'Save changes', saved: 'Changes saved.',
+    saving: 'Saving…', loading: 'Loading accounts…', retry: 'Retry', empty: 'No staff accounts yet.',
+    noMatch: 'No matching accounts.', never: 'Never', last: 'Last sign-in', actions: 'Actions',
+    status: 'Status', person: 'Account', mismatch: 'Passwords do not match.',
+    hint: 'Use at least 15 characters. Share privately. Staff must change this password at sign-in.',
+    resetNote: 'The old password will stop working. Account status will stay the same.',
+    disableNote: 'This person will no longer be able to sign in. Their sales history will be kept.',
+    enableNote: 'This person will be able to sign in again with their current password.',
+    FORBIDDEN: 'Administrator access is required.', INVALID: 'Check the names and account details.',
+    WEAK: 'Choose a different password. Avoid short, repeated or predictable patterns.',
+    DUPLICATE: 'This username is already in use.', STALE: 'The account changed. Reload the list and try again.',
+    BUSY: 'Another change is in progress. Try again.', FAILED: 'Could not complete the request. Please retry.'
+  },
+  ar: {
+    temporary: 'يلزم تغيير كلمة المرور',
+    title: 'حسابات الموظفين', intro: 'إدارة حسابات المديرين وموظفي الكاشير وصلاحيات الدخول.',
+    create: 'إضافة حساب', edit: 'تعديل الحساب', reset: 'إعادة تعيين كلمة المرور', activate: 'تفعيل',
+    deactivate: 'تعطيل', all: 'كل الأدوار', manager: 'مدير', cashier: 'كاشير',
+    search: 'البحث بالاسم أو اسم المستخدم', active: 'نشط', disabled: 'معطّل',
+    user: 'اسم المستخدم', name: 'الاسم الكامل', role: 'الدور', password: 'كلمة المرور المؤقتة',
+    confirm: 'تأكيد كلمة المرور', cancel: 'إلغاء', save: 'حفظ التغييرات', saved: 'تم حفظ التغييرات.',
+    saving: 'جارٍ الحفظ…', loading: 'جارٍ تحميل الحسابات…', retry: 'إعادة المحاولة', empty: 'لا توجد حسابات موظفين حتى الآن.',
+    noMatch: 'لا توجد حسابات مطابقة.', never: 'لم يسجّل الدخول بعد', last: 'آخر دخول', actions: 'الإجراءات',
+    status: 'الحالة', person: 'الحساب', mismatch: 'كلمتا المرور غير متطابقتين.',
+    hint: 'استخدم ١٥ حرفًا على الأقل وسلّمها للموظف بشكل خاص. سيُطلب منه تغييرها عند الدخول.',
+    resetNote: 'ستتوقف كلمة المرور السابقة عن العمل دون تغيير حالة الحساب.',
+    disableNote: 'لن يتمكن الموظف من تسجيل الدخول. سيظل سجل مبيعاته محفوظًا.',
+    enableNote: 'سيتمكن الموظف من تسجيل الدخول مجددًا بكلمة مروره الحالية.',
+    FORBIDDEN: 'يجب تسجيل الدخول بحساب مسؤول النظام.', INVALID: 'راجع الأسماء وبيانات الحساب.',
+    WEAK: 'اختر كلمة مرور مختلفة وتجنّب العبارات القصيرة أو المتكررة أو المتوقعة.',
+    DUPLICATE: 'اسم المستخدم مستخدم بالفعل.', STALE: 'تغيّر الحساب. أعد تحميل القائمة وحاول مجددًا.',
+    BUSY: 'يوجد تغيير قيد التنفيذ. حاول مجددًا.', FAILED: 'تعذّر إتمام الطلب. حاول مجددًا.'
+  }
+}

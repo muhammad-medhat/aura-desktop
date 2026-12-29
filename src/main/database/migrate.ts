@@ -12,6 +12,10 @@ import { defaultSettingsMigration } from './migrations/011-default-settings.ts'
 import { defaultExpenseCategoriesMigration } from './migrations/012-default-expense-categories.ts'
 import { saleVariantSnapshotMigration } from './migrations/013-sale-variant-snapshot.ts'
 
+import { staffPasswordMigration } from './migrations/014-staff-password-change.ts'
+
+import { securityAuditMigration } from './migrations/015-security-audit.ts'
+
 interface Migration {
   version: number
   name: string
@@ -53,7 +57,9 @@ const migrations = defineMigrations([
   defaultUnitsMigration,
   defaultSettingsMigration,
   defaultExpenseCategoriesMigration,
-  saleVariantSnapshotMigration
+  saleVariantSnapshotMigration,
+  staffPasswordMigration,
+  securityAuditMigration
 ])
 
 // A validated sequence starts at 1 with no gaps, so its length is the target version.

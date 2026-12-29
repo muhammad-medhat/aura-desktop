@@ -20,7 +20,9 @@ const contextBridge = {
     exposed.set(name, value)
   }
 }
-const ipcRenderer = { async invoke(...args) { calls.push(args) } }
+const ipcRenderer = Object.assign(new EventEmitter(), {
+  async invoke(...args) { calls.push(args) }
+})
 globalThis.__bridgeMocks = { app, ipcMain, contextBridge, ipcRenderer }
 let revision = 0
 const hooks = registerHooks({
@@ -60,6 +62,24 @@ const contract = {
     getStartupState: ['aura:setup:state'],
     completeSetup: ['aura:setup:complete', { storeNameEn:'Test' }]
   },
+  auraAudit: { list: ['aura:audit:list',{}] },
+  auraStaff: {
+    list: ['aura:staff:list'],
+    create: ['aura:staff:create',{username:'test'}],
+    edit: ['aura:staff:edit',{id:1}],
+    setActive: ['aura:staff:active',{id:1,active:false}],
+    resetPassword: ['aura:staff:password',{id:1,password:'fixture'}]
+  },
+  auraAuth: {
+    changePassword: ['aura:auth:change-password',{currentPassword:'fixture',newPassword:'replacement'}],
+    login: ['aura:auth:login',{username:'fixture',password:'fixture value'}],
+    logout: ['aura:auth:logout'],
+    getSession: ['aura:auth:session'],
+    lock: ['aura:auth:lock'],
+    unlock: ['aura:auth:unlock','fixture value'],
+    getPermissions: ['aura:auth:permissions'],
+    onSessionChanged: null
+  },
   auraBackup: {
     unlock: ['aura:backup:unlock','fixture','fixture value'],
     lock: ['aura:backup:lock'],
@@ -74,7 +94,7 @@ const contract = {
   }
 }
 
-test('only the three fixed bridges are exposed and each method invokes its own channel',async()=>{
+test('only the six fixed bridges are exposed and each method invokes its own channel',async()=>{
   await load(true,true)
   assert.deepEqual([...exposed.keys()].sort(),Object.keys(contract).sort())
   assert.equal(calls.length,0)
@@ -83,6 +103,12 @@ test('only the three fixed bridges are exposed and each method invokes its own c
     assert.ok(Object.isFrozen(bridge))
     assert.deepEqual(Object.getOwnPropertyNames(bridge).sort(),Object.keys(methods).sort())
     for(const [method, expected] of Object.entries(methods)){
+      if (expected === null) {
+        const off = bridge[method](() => {})
+        assert.equal(typeof off,'function')
+        off()
+        continue
+      }
       await bridge[method](...expected.slice(1),'extra argument')
       assert.deepEqual(calls.splice(0),[expected])
     }
@@ -111,7 +137,7 @@ test('sandboxed preload imports only local modules and the electron runtime',asy
   const check = registerHooks({
     resolve(spec,ctx,next){
       if(ctx.parentURL?.includes('/src/preload/')){
-        if(!spec.startsWith('./')) seen.add(spec)
+        if(!spec.startsWith('./') && !['../shared/authIpc.ts','../shared/staff.ts','../shared/audit.ts'].includes(spec)) seen.add(spec)
       }
       return next(spec,ctx)
     }
@@ -127,7 +153,7 @@ test('a restricted process without isMainFrame still excludes embedded documents
     assert.equal(exposed.size,0)
     globalThis.window.top = globalThis.window
     await load(undefined,true)
-    assert.equal(exposed.size,3)
+    assert.equal(exposed.size,6)
   } finally { delete globalThis.window }
 })
 

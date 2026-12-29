@@ -12,7 +12,7 @@ export interface SetupInput {
 
 export type SetupState =
   | { screen: 'setup' }
-  | { screen: 'login' }
+  | { screen: 'login'; storeNameAr?: string; storeNameEn?: string }
   | { screen: 'recovery'; reason: 'ADMIN_ROLE_MISSING' | 'NO_ACTIVE_USERS' }
 
 export type SetupResult =

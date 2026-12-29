@@ -1,0 +1,62 @@
+.staff { max-width: 1120px; margin: auto; color: var(--text); }
+.staff .staff-heading, .staff-tools, .staff-actions, .staff-modal footer, .staff button, .staff-tools label {
+  display: flex; align-items: center; gap: 10px;
+}
+.staff .staff-heading { justify-content: space-between; margin-bottom: 22px; gap: 16px; }
+.staff .staff-heading h1 { margin: 0 0 4px; font-size: 25px; color: var(--text); }
+.staff p { margin: 0; font-size: 14px; line-height: 1.55; }
+.staff button, .staff select, .staff input, .staff-tools label {
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+  color: var(--text); padding: 9px 13px; font-size: 14px; min-height: 40px;
+}
+.staff button { white-space: nowrap; font-weight: 600; justify-content: center; }
+.staff button:hover { background: var(--primary-hover); color: var(--primary); }
+.staff .staff-primary { background: var(--primary); color: var(--surface); border-color: transparent; }
+.staff .staff-danger { background: #b42332; color: white; border-color: transparent; }
+.staff .staff-primary:hover, .staff .staff-danger:hover { filter: brightness(1.1); }
+.staff :is(button,input,select):focus-visible, .staff-tools label:focus-within {
+  outline: 2px solid var(--primary); outline-offset: 2px;
+}
+.staff-card, .staff-modal {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 17px;
+  box-shadow: var(--shadow-sm); overflow: auto; color: var(--text);
+}
+.staff-tools { padding: 18px; justify-content: space-between; }
+.staff-tools label { color: var(--text-muted); flex: 1; max-width: 380px; }
+.staff .staff-tools input { width: 100%; min-width: 0; padding: 0; border: 0; min-height: 0; outline: none; }
+.staff table { width: 100%; border-collapse: collapse; text-align: start; font-size: 14px; }
+.staff :is(th,td) { padding: 16px; text-align: start; border-top: 1px solid var(--border); }
+.staff th { background: var(--surface-secondary); color: var(--text-muted); font-size: 13px; }
+.staff td:first-child { overflow-wrap: anywhere; width: 32%; }
+.staff td small { display: block; font-size: 13px; color: var(--text-muted); margin-top: 3px; }
+.staff td:last-child { width: 1%; }
+.staff .staff-actions { gap: 7px; }
+.staff .staff-actions button { width: 36px; min-height: 36px; padding: 0; color: var(--primary); }
+.staff .staff-actions .staff-deactivate, .staff [role=alert] { color: var(--danger); }
+.staff-on, .staff-off { display: inline-block; padding: 3px 10px; border-radius: 24px; font-size: 13px; font-weight: 600; }
+.staff-off { color: var(--text-muted); background: var(--surface-secondary); }
+.staff-on, .staff .staff-success { color: var(--success); background: color-mix(in srgb,var(--success) 10%,var(--surface)); }
+.staff .staff-success { margin-bottom: 14px; padding: 10px 16px; border-radius: 10px; }
+.staff-empty { text-align: center; padding: 64px 12px; color: var(--primary); }
+.staff-empty p { margin-top: 12px; }
+.staff-modal { width: min(440px,94vw); max-height: 94vh; margin: auto; padding: 24px; box-shadow: var(--shadow-md); }
+.staff-modal::backdrop { background: rgb(5 23 30 / 65%); }
+.staff-modal form { display: grid; gap: 13px; }
+.staff-modal h2 { font-size: 21px; margin: 0; color: var(--primary); }
+.staff-modal strong { overflow-wrap: anywhere; }
+.staff-modal label { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
+.staff-modal :is(input,select) { width: 100%; font-weight: 400; }
+.staff-modal footer { justify-content: flex-end; margin-top: 6px; }
+.staff-modal [role=alert] { font-size: 14px; }
+@media (max-width: 1080px) {
+  .staff-date { display: none; }
+  .staff :is(th,td) { padding: 12px 10px; }
+}
+@media (max-height: 660px) {
+  .staff-modal { padding: 15px 20px; }
+  .staff-modal form { gap: 7px; }
+  .staff-modal label { gap: 2px; }
+  .staff-modal :is(input,select) { min-height: 34px; padding: 5px 10px; }
+  .staff-modal footer { margin-top: 0; }
+}
+.staff td .staff-temporary { color: var(--primary); font-weight: 600; }

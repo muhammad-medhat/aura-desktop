@@ -12,8 +12,8 @@ test('only explicit development preview enables Pro', () => {
   assert.equal(pro.info.edition,'pro')
 })
 test('edition matrix', () => {
-  const exclusive = ['suppliers','purchases','supplierBalances','creditSales','expenses','advancedReports','advancedPermissions']
-  assert.equal(Object.keys(standard.info.features).length,26)
+  const exclusive = ['suppliers','purchases','supplierBalances','creditSales','expenses','advancedReports','advancedPermissions','securityAudit']
+  assert.equal(Object.keys(standard.info.features).length,27)
   for (const [key, value] of Object.entries(standard.info.features)) {
     assert.equal(value,!exclusive.includes(key))
     assert.equal(pro.info.features[key],true)

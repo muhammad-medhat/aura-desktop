@@ -63,3 +63,16 @@ test('database errors do not grant setup',async t=>{
   h.db.exec('DROP TABLE settings')
   assert.deepEqual(h.getStartupState('main'),{ok:false,code:'SETUP_FAILED'})
 })
+
+test('setup cannot commit if the original page closes during hashing',async t=>{
+  const {db}=fixture(t)
+  let live=true
+  const repo=createAdminRepository(db,passwords)
+  const h=createSetupHandlers(()=>live,()=>({screen:'setup'}),repo)
+  const pending=h.completeSetup('main',data)
+  live=false
+  assert.deepEqual(await pending,{ok:false,code:'FORBIDDEN'})
+  assert.equal(db.prepare('SELECT count(*) AS n FROM users').get().n,0)
+  assert.equal(db.prepare('SELECT value FROM settings').get().value,'Original')
+  assert.equal(repo.canInitialize(),true)
+})

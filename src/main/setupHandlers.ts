@@ -104,9 +104,12 @@ export function createSetupHandlers<Event>(
     busy = true
     try {
       const { admin, store } = parseInput(input)
-      await admins.createFirstAdmin(admin, store)
+      await admins.createFirstAdmin(admin, store, () => trusted(event))
       return { ok: true, state: { screen: 'login' } }
     } catch (error) {
+      if (error instanceof Error && error.message === 'SETUP_REQUEST_EXPIRED') {
+        return { ok: false, code: 'FORBIDDEN' }
+      }
       if (error instanceof Error && error.message === 'INVALID_INPUT') {
         return { ok: false, code: 'INVALID_INPUT' }
       }

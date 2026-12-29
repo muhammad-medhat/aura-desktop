@@ -2,16 +2,18 @@ import { useState, useEffect } from 'react'
 import type { ReactNode } from 'react'
 import Sidebar from './Sidebar'
 import { useLanguage } from '../contexts/LanguageContext'
-import type { PageId } from './Sidebar'
+import type { PageId } from '../routing/routes'
 import Header from './Header'
 
 interface AppLayoutProps {
+  allowed: readonly PageId[]
   activePage: PageId
   onNavigate: (page: PageId) => void
   children: ReactNode
 }
 
 export default function AppLayout({
+  allowed,
   activePage,
   onNavigate,
   children
@@ -33,7 +35,7 @@ export default function AppLayout({
   const title = t(activePage)
   return (
     <div className={`app-layout ${isCollapsed ? 'collapsed' : ''}`}>
-      <Sidebar activePage={activePage} onNavigate={onNavigate} isCollapsed={isCollapsed} />
+      <Sidebar allowed={allowed} activePage={activePage} onNavigate={onNavigate} isCollapsed={isCollapsed} />
 
       <div className="app-main">
         <Header title={title} isCollapsed={isCollapsed} onToggleSidebar={toggleSidebar} />

@@ -10,7 +10,7 @@ const minimum = {
   backupRestore: 'standard',
   suppliers: 'pro', purchases: 'pro', supplierBalances: 'pro',
   creditSales: 'pro', expenses: 'pro', advancedReports: 'pro',
-  advancedPermissions: 'pro'
+  advancedPermissions: 'pro', securityAudit: 'pro'
 } as const satisfies Record<Feature, Edition>
 
 export function createPolicy(packaged: boolean, preview?: string) {

@@ -2,3 +2,6 @@
 import './editionBridge'
 import './setupBridge'
 import './backupBridge'
+import './authBridge'
+import './staffBridge'
+import './auditBridge'

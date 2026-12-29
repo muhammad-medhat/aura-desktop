@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.backup-contracts.json",
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "files": ["aura-auth-bridge.types.ts"]
+}

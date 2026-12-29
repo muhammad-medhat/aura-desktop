@@ -85,13 +85,23 @@ insert.run(user,'Owner',hash,'admin')
 insert.run('staff','Staff',hash,'cashier')
 schedulerModule.installBackupScheduler(db,{schedule:{enabled:false,times:['20:00'],weekdays:[0,1,2,3,4,5,6]}})
 await schedulerModule.backupScheduler.checkNow()
-registerBackupIpc(win,db)
+let restricted=false
+registerBackupIpc(win,db,()=>restricted)
 let id
 test('preload exposes a narrow frozen bridge without invoke or deletion',()=>{
   assert.ok(Object.isFrozen(api))
   assert.equal(api.invoke,undefined)
   assert.equal(api.applyRetention,undefined)
   assert.equal(handlers.size,10)
+})
+test('mandatory password change blocks even valid backup credentials and revokes old access',async()=>{
+  assert.equal((await unlock()).ok,true)
+  restricted=true
+  try {
+    assert.equal((await api.listBackups()).code,'FORBIDDEN')
+    assert.equal((await unlock()).code,'FORBIDDEN')
+  } finally { restricted=false }
+  assert.equal((await api.listBackups()).code,'FORBIDDEN')
 })
 test('locked requests have no backup side effects',async()=>{
   for(const fn of [api.listBackups,api.createManualBackup,api.getHistory,api.getSchedule,api.previewRetention]) {

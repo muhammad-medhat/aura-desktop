@@ -66,10 +66,10 @@ export function createAdminRepository(db: DatabaseSync, passwords: PasswordServi
     return { id: row.id, username: row.username, displayName: row.display_name }
   }
 
-  // async function createFirstAdmin(input: NewAdministrator, store?: InitialStore): Promise<Administrator> {
   async function createFirstAdmin(
     input: NewAdministrator,
-    store?: InitialStore
+    store?: InitialStore,
+    trusted: () => boolean = () => true
   ): Promise<Administrator> {
     if (!canInitialize()) throw new Error('SETUP_ALREADY_COMPLETED')
     const username = cleanName(input.username)
@@ -87,6 +87,7 @@ export function createAdminRepository(db: DatabaseSync, passwords: PasswordServi
     const hash = await passwords.hashPassword(password)
     if (!hash || hash === password) throw new Error('PASSWORD_HASH_FAILED')
 
+    if (!trusted()) throw new Error('SETUP_REQUEST_EXPIRED')
     db.exec('BEGIN IMMEDIATE')
     try {
       if (!canInitialize()) throw new Error('SETUP_ALREADY_COMPLETED')

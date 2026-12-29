@@ -78,3 +78,20 @@ for (const { version } of migrations) {
     assert.equal((await runProtectedUpgrade(db, options)).status, 'current')
   })
 }
+
+test('version 14 flags only previously unused staff accounts, preserving credentials', t=>{
+  const db=new DatabaseSync(':memory:')
+  t.after(()=>db.close())
+  for(const m of migrations.slice(0,13)) db.exec(m.sql)
+  db.exec(`INSERT INTO users(role_id,username,display_name,password_hash)
+    SELECT id,code,code,'preserved' FROM roles;
+    INSERT INTO users(role_id,username,display_name,password_hash,last_login_at)
+    SELECT id,'existing','Existing','preserved',CURRENT_TIMESTAMP FROM roles WHERE code='manager';
+    UPDATE users SET is_active=0 WHERE username='cashier'`)
+  db.exec(migrations[13].sql)
+  const rows=db.prepare('SELECT * FROM users').all()
+  assert.deepEqual(Object.fromEntries(rows.map(r=>[r.username,r.must_change_password])),
+    {admin:0,manager:1,cashier:1,existing:0})
+  assert.ok(rows.every(r=>r.password_hash==='preserved'))
+  assert.equal(rows.find(r=>r.username==='cashier').is_active,0)
+})
