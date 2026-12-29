@@ -126,3 +126,39 @@ test('edit rejects unit changes and unauthorized writes',t=>{
   const {db,draft,create}=fixture(t); const p=create(draft).data; const values=editDraft(p); values.variants[0].unitId=1
   assert.deepEqual(createProductRepository(db,()=>true).saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'INVALID_INPUT'}); assert.deepEqual(createProductRepository(db,()=>false).saveProduct({mode:'edit',expected:p,values},1),{ok:false,code:'FORBIDDEN'})
 })
+
+test('product archive blocks nonzero stock then preserves ledger and restores identity',t=>{
+  const {db,draft,create}=fixture(t); const p=create(draft).data; const repo=createProductRepository(db,()=>true); const v=p.variants[0]
+  assert.deepEqual(repo.setProductActive({id:p.id,active:false},1),{ok:false,code:'NONZERO_STOCK'})
+  db.prepare("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes) VALUES(?,1,'adjustment',-10,'test')").run(v.id)
+  const history=db.prepare('SELECT * FROM stock_movements').all()
+  const r=repo.setProductActive({id:p.id,active:false},1); assert.equal(r.ok,true); assert.equal(r.data.active,false); assert.equal(r.data.variants[0].active,false)
+  assert.deepEqual(repo.setVariantActive({id:v.id,active:true},1),{ok:false,code:'INACTIVE'})
+  assert.deepEqual(repo.setProductActive({id:p.id,active:true},1).data,p)
+  assert.deepEqual(db.prepare('SELECT * FROM stock_movements').all(),history)
+})
+test('variant archive protects stock and last active variant',t=>{
+  const {db,draft,variant,create}=fixture(t); const p=create({...draft,kind:'variable',variants:[{...variant,nameEn:'Gold',openingQuantityScaled:0},{...variant,nameEn:'Silver'}]}).data; const repo=createProductRepository(db,()=>true); const [a,b]=p.variants
+  assert.deepEqual(repo.setVariantActive({id:b.id,active:false},1),{ok:false,code:'NONZERO_STOCK'})
+  assert.equal(repo.setVariantActive({id:a.id,active:false},1).ok,true)
+  assert.equal(repo.setProductActive({id:p.id,active:true},1).data.variants[0].active,false)
+  db.prepare("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes) VALUES(?,1,'adjustment',-10,'test')").run(b.id)
+  assert.deepEqual(repo.setVariantActive({id:b.id,active:false},1),{ok:false,code:'IN_USE'})
+  assert.equal(repo.setVariantActive({id:a.id,active:true},1).ok,true)
+})
+test('reactivation validates category and units atomically',t=>{
+  const {db,draft,variant,create}=fixture(t); const categoryId=Number(db.prepare("INSERT INTO categories(name_en) VALUES('Jewelry')").run().lastInsertRowid); const p=create({...draft,categoryId,variants:[{...variant,openingQuantityScaled:0}]}).data; const repo=createProductRepository(db,()=>true)
+  assert.equal(repo.setProductActive({id:p.id,active:false},1).ok,true)
+  db.prepare('UPDATE categories SET is_active=0 WHERE id=?').run(categoryId)
+  assert.deepEqual(repo.setProductActive({id:p.id,active:true},1),{ok:false,code:'INACTIVE'})
+  db.prepare('UPDATE categories SET is_active=1 WHERE id=?').run(categoryId); db.prepare('UPDATE units SET is_active=0 WHERE id=?').run(variant.unitId)
+  assert.deepEqual(repo.setProductActive({id:p.id,active:true},1),{ok:false,code:'INACTIVE'}); assert.equal(repo.getProduct(p.id).data.active,false)
+  db.prepare('UPDATE units SET is_active=1 WHERE id=?').run(variant.unitId); assert.equal(repo.setProductActive({id:p.id,active:true},1).ok,true)
+})
+test('activation validates permission, inputs and caller transaction',t=>{
+  const {db,draft,create}=fixture(t); const p=create(draft).data; const repo=createProductRepository(db,()=>true)
+  assert.deepEqual(createProductRepository(db,()=>false).setProductActive({id:p.id,active:false},1),{ok:false,code:'FORBIDDEN'})
+  assert.deepEqual(repo.setProductActive({id:p.id,active:0},1),{ok:false,code:'INVALID_INPUT'})
+  assert.deepEqual(repo.setVariantActive({id:999,active:false},1),{ok:false,code:'NOT_FOUND'})
+  db.exec('BEGIN'); assert.deepEqual(repo.setProductActive({id:p.id,active:false},1),{ok:false,code:'BUSY'}); assert.equal(db.isTransaction,true); db.exec('ROLLBACK')
+})

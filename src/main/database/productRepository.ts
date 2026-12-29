@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
-import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance, SaveProductInput } from '../../shared/catalog'
+import type { CatalogError, CatalogResult, NewVariant, ProductDraft, ProductDetail, ProductVariant, Product, ProductFilter, Page, InventoryBalance, SaveProductInput, SetActiveInput } from '../../shared/catalog'
 
 class ProductError extends Error {
   readonly code: CatalogError
@@ -216,7 +216,7 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
           if (!integer(categoryId,1)) fail('INVALID_INPUT')
           const category = db.prepare('SELECT is_active FROM categories WHERE id=?').get(categoryId)
           if (!category) fail('NOT_FOUND')
-          if (category.is_active !== 1 && categoryId !== current.categoryId) fail('INACTIVE')
+          if (category.is_active !== 1 && (current.active || categoryId !== current.categoryId)) fail('INACTIVE')
         }
         if (!Array.isArray(variants) || variants.length < 1 || variants.length > 100 ||
             (kind !== 'simple' && kind !== 'variable') || (kind === 'simple' && variants.length !== 1)) fail('INVALID_INPUT')
@@ -243,6 +243,7 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
           if (old) {
             db.prepare('UPDATE product_variants SET name_ar=?,name_en=?,sku=?,barcode=?,cost_minor=?,price_minor=?,low_stock_threshold_scaled=? WHERE id=?').run(va,ve,sku,barcode,costMinor,priceMinor,lowStockThresholdScaled,old.id)
           } else {
+            if (!current.active) fail('INACTIVE')
             const unitId = v.unitId, opening = v.openingQuantityScaled === undefined ? 0 : v.openingQuantityScaled
             if (!integer(unitId,1) || !integer(opening)) fail('INVALID_INPUT')
             const unit = db.prepare('SELECT is_active FROM units WHERE id=?').get(unitId)
@@ -264,5 +265,61 @@ export function createProductRepository(db: DatabaseSync, authorizeWrite: () => 
       }
     })
   }
-  return {createProduct,saveProduct,listProducts,getProduct,getVariant,getInventoryBalance}
+  // Archive all variants with the parent; restore explicitly after validating dependencies.
+  function changeActive(input: SetActiveInput, actorId: number, variantOnly: boolean): CatalogResult<ProductDetail> {
+    return read(() => {
+      if (db.isTransaction) fail('BUSY')
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (authorizeWrite() !== true || !integer(actorId,1) ||
+            !db.prepare('SELECT id FROM users WHERE id=? AND is_active=1').get(actorId)) fail('FORBIDDEN')
+        record(input,['id','active'])
+        if (!integer(input.id,1) || typeof input.active !== 'boolean') fail('INVALID_INPUT')
+        const selected = variantOnly ? getVariant(input.id) : null
+        if (selected && !selected.ok) fail(selected.code)
+        const result = getProduct(selected?.data.productId ?? input.id)
+        if (!result.ok) fail(result.code)
+        const product = result.data
+        const targets = variantOnly ? product.variants.filter(v => v.id === input.id) : product.variants
+        if (!targets.length) fail('NOT_FOUND')
+        if (input.active) {
+          if (variantOnly && !product.active) fail('INACTIVE')
+          if (product.categoryId !== null && !db.prepare('SELECT id FROM categories WHERE id=? AND is_active=1').get(product.categoryId)) fail('INACTIVE')
+          for (const v of targets.filter(v => variantOnly || !product.active || v.active)) {
+            if (!db.prepare('SELECT id FROM units WHERE id=? AND is_active=1').get(v.unitId)) fail('INACTIVE')
+          }
+        } else {
+          for (const v of targets) {
+            const balance = getInventoryBalance(v.id)
+            if (!balance.ok) fail(balance.code)
+            if (balance.data.quantityScaled !== 0) fail('NONZERO_STOCK')
+          }
+          if (variantOnly && product.active && !product.variants.some(v => v.id !== input.id && v.active)) fail('IN_USE')
+        }
+        if (!variantOnly) {
+          // An already active parent must not implicitly restore archived variants.
+          if (product.active !== input.active || !input.active) {
+            db.prepare('UPDATE products SET is_active=? WHERE id=?').run(Number(input.active),product.id)
+            db.prepare('UPDATE product_variants SET is_active=? WHERE product_id=?').run(Number(input.active),product.id)
+          }
+        } else {
+          db.prepare('UPDATE product_variants SET is_active=? WHERE id=?').run(Number(input.active),input.id)
+        }
+        const updated = getProduct(product.id)
+        if (!updated.ok) fail(updated.code)
+        db.exec('COMMIT')
+        return updated.data
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK')
+        throw error
+      }
+    })
+  }
+  function setProductActive(input: SetActiveInput, actorId: number): CatalogResult<ProductDetail> {
+    return changeActive(input,actorId,false)
+  }
+  function setVariantActive(input: SetActiveInput, actorId: number): CatalogResult<ProductDetail> {
+    return changeActive(input,actorId,true)
+  }
+  return {createProduct,saveProduct,listProducts,getProduct,getVariant,getInventoryBalance,setProductActive,setVariantActive}
 }
