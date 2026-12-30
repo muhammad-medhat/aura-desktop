@@ -1,0 +1,149 @@
+# Aura POS 6.7.1 | Sales and checkout repository design
+
+Apply over 6.6.8. This is a design package for schema 17. It adds shared
+types, a compile-only repository contract, reference arithmetic and executable
+SQLite scenarios. There is no runtime sale writer, scanner driver, UI, IPC
+registration, payment gateway or migration in this step.
+
+## Boundaries
+
+| Entry point | Responsibility |
+| --- | --- |
+| Catalog lookup | Resolve exact barcode or SKU, or search by text |
+| Customer lookup | Select an active customer using the limited checkout projection |
+| quoteSale | Validate and reprice the cart in one read snapshot. No reservation or writes |
+| postSale | Revalidate, settle and commit one invoice and its stock deductions |
+| Return and collection services (later) | Append linked returns and receipts or refunds to existing invoices |
+
+The future main service must derive SaleContext from the live authenticated
+session. Require sales.create and products.lookup, plus customers.lookup if
+a customer is supplied. Verify the same employee and edition again inside
+the write transaction and before releasing quote results. Reject locked,
+expired, replaced or password-change-required sessions. Never accept employee
+identity, costs, invoice numbers, balances or permission flags from the client.
+Restrict IPC to trusted senders, exact plain data records and dense arrays.
+Reject hidden fields, accessors, proxies and unknown properties. Keep SQL
+parameters bound and return public errors without internal details.
+
+## Scanner and cart
+
+1. Treat keyboard-wedge input as text. Remove the scanner terminator and
+   call the existing catalog service lookup with mode barcode. Preserve zeros
+   and case. No numeric coercion, substring match or automatic SKU fallback.
+   Offer separate SKU and text modes. Unknown or inactive codes cannot add
+   a line. The available flag is advisory and reveals no stock count.
+2. Repeated piece scans increment one line. For fractional units prompt for
+   measured quantity. Use parseUnitQuantity with the persisted unit precision
+   (0–3). Arabic and English input are supported. Reject excess precision
+   without rounding. Never treat a barcode as a weight without a configured
+   format. The repository accepts one positive scaled quantity per variant.
+3. Proposed limits are 1–100 unique lines and at most 10 payment entries.
+   Validate positive safe IDs, safe integer amounts and exact fields.
+   Reject duplicate variants, unavailable products, inactive units or
+   categories and requested quantities above inventory_balances.
+4. Read current price, cost, exact SKU, product and variant labels, unit code
+   and precision from SQLite. Compare expectedPriceMinor and expectedTotalMinor
+   against trusted calculations. A mismatch requires a fresh quote and operator
+   confirmation. Never accept an override from checkout. Snapshot the product
+   label plus variant label, preferring Arabic with English fallback, and the
+   current active customer's name. Walk-ins use null for both customer fields.
+
+## Pricing and discounts
+
+Money uses integer minor units for the configured currency. Use BigInt for
+intermediate products and allocation. Keep public amounts JSON-safe numbers.
+For scale S = 10^decimalPlaces, gross = floor((price × quantityScaled +
+floor(S/2)) / S). Round once per merged line. Reject unsafe totals and
+numerators outside signed SQLite integer range, including the future return
+calculation in migration 006. A 0.500 m line at 101 minor units per metre
+rounds to 51. Do not use binary floating point for monetary calculations.
+
+Proposed policy for this step allows admin and manager discounts in both
+editions. Cashiers can sell at the listed price. The existing permission
+service has no discount-specific key. Enforce this policy explicitly in main
+before enabling discounts. Use fixed amounts only. A line discount cannot
+exceed gross. Apply the invoice discount to the remaining line amounts.
+Allocate integer floors proportionally, then assign residual minor units by
+descending remainder with ascending variant ID as the tie breaker. For zero
+subtotal allow only zero invoice discount. Persist each combined discount in
+sale_items.discount_minor. SQLite generates total_minor. Never subtract the
+header discount a second time. Returns use the original allocated snapshots.
+
+| Example | Gross | Line discount | Invoice share | Final |
+| --- | ---: | ---: | ---: | ---: |
+| Cord, 0.500 m at 101 | 51 | 0 | 0 | 51 |
+| Ring, 1 piece at 100 | 100 | 0 | 1 | 99 |
+| Total | 151 | 0 | 1 | 150 |
+
+## Settlement and credit
+
+Validate positive amounts. Sum card, transfer and wallet payments first.
+Reject noncash overpayment. Accept at most one cash tender, only when a
+positive remainder exists. Apply min(tender, remainder). Return the excess
+as change. For the example above, card 70 and cash tendered 100 yield a cash
+receipt of 80 and change of 20. Insert only the applied amounts as positive
+receipts. Change is not a refund. Reject zero receipts. Never store card
+credentials. Optional references are external transaction IDs only, trimmed
+and bounded to 100 visible characters. External authorization and reversal
+must be handled separately from SQLite. Schema 17 does not retain tendered
+cash or change for reprints. They are immediate response fields only.
+
+| Final SQLite balance | Standard | Pro |
+| --- | --- | --- |
+| Zero, including fully discounted sale | Allowed | Allowed |
+| Positive, active customer, admin or manager | Reject | Require sales.credit |
+| Positive, cashier or walk-in | Reject | Reject |
+| Negative | Reject | Reject |
+
+Zero payments are possible for a zero total or an authorized fully credit
+sale. Always call permissions.requireCheckout with the stored sale_balances
+amount and linked customer before commit, even for zero. Verify the same
+session, and map authorization failures to FORBIDDEN. A positive Pro sale
+without a customer needs CUSTOMER_REQUIRED. No independent debt row is
+necessary. customer_balances already derives debt from posted invoices.
+
+## Atomic posting sequence
+
+1. Validate the request and authorize in main. If the supplied connection
+   already owns a transaction, return BUSY. Acquire BEGIN IMMEDIATE before
+   reading any mutable checkout state. Reauthorize and reprice from SQLite.
+2. Recheck active customer and product dependencies under lock. Validate
+   the entire cart and payment plan before inserting the first row.
+3. Read invoice.sales_prefix, invoice.number_width and invoice.start_number.
+   Proposed sequence storage is the new settings key invoice.sales_next,
+   initialized lazily on first successful posting. Validate decimal strings
+   strictly, positive safe start and next values, width 1–16, nonblank
+   trimmed prefix without controls. Use max(start,next) and pad without truncation.
+   Example output is INV-000001. Skip existing invoice numbers using SQLite's
+   NOCASE comparison. Cap attempts at 1,000 and fail on exhaustion or overflow.
+   Keep the sequence across prefix changes. Advance it inside the same
+   transaction. The unique invoice constraint remains authoritative.
+4. Insert the sales header with employee and customer snapshots. For each
+   line insert one negative sale movement and link its returned ID to exactly
+   one sale_items row. Store authoritative unit cost internally. Never update
+   the inventory view directly. Migrations 005, 006, 013 and 017 enforce stock,
+   movement linkage, snapshots and active customer restrictions.
+5. Insert applied receipts. Compare sale_balances net, paid and outstanding
+   values with the calculated amounts. Check line and movement counts, IDs
+   and expected final stock. Run authorizeSettlement using the real permission
+   service. Commit before returning a public receipt. Print after commit.
+6. Roll back only an owned transaction on any error. Map busy or locked to
+   BUSY. Quarantine a connection on rollback failure. A print failure requires
+   a reprint. Never repost automatically after an uncertain commit. Schema
+   17 has no durable checkout request ID. Prevent double submission in the UI
+   and reconcile uncertain results against invoice history. Exactly-once
+   retry support would require a later persistent request key.
+
+## Verification
+
+From the project root with Node 24 and installed dependencies run
+
+    node --test docs/sales/checkout-design.test.mjs tests/aura-editions.test.mjs tests/aura-permissions.test.mjs
+    npx --no-install tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --types node docs/sales/repository.contract.ts
+    npm run build
+
+The examples use disposable databases, simple product fixtures, simulated
+sessions and actual migration triggers. The arithmetic helper and SQL example
+are design checks only. Production must additionally enforce the input
+boundary, session lifecycle, reference validation and post-write checks above.
+Next implement validated cart quoting and barcode resolution before posting.
