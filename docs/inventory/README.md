@@ -10,7 +10,7 @@ The checks use temporary databases. They verify the existing schema and selected
 
 ## Boundaries
 
-Implement createInventoryRepository(db) in src/main/database/inventoryRepository.ts next.
+As of 6.5.4, createInventoryRepository(db) in src/main/database/inventoryRepository.ts supports balance reads, history, direct opening and manual receiving.
 Use synchronous node:sqlite on the supplied connection. Keep src/shared/inventory.ts
 as the asynchronous bridge contract. The service will own permissions, session
 identity and error translation. IPC will verify sender and request shape.
@@ -57,14 +57,14 @@ their signed movements and line linkage in one transaction.
 
 | Method | Input | Persisted entry | Guard |
 | --- | --- | --- | --- |
-| recordOpening | Positive quantity, optional notes | opening, +quantity | No prior movement, otherwise OPENING_NOT_FIRST |
+| recordOpening | Positive quantity, required reason in notes | opening, +quantity | No prior movement, otherwise OPENING_NOT_FIRST |
 | receiveStock | Positive quantity and reason | adjustment, +quantity | Manual receipt only |
 | recordDamage | Positive magnitude and reason | damage, −quantity | Quantity at most current stock, otherwise INSUFFICIENT_STOCK |
 | reconcileCount | Absolute count, expectedLatestMovementId and reason | adjustment, count − current | Check movement token first, then reject zero difference |
 
 A zero opening during product creation skips the entry. A direct zero opening
 request returns INVALID_QUANTITY. A count of zero is valid. Require a trimmed
-visible reason for every damage or adjustment (REASON_REQUIRED), cap notes and
+visible reason for every direct opening, damage or adjustment (REASON_REQUIRED), cap notes and
 reasons at 500 code points and reject control characters. Receipts and counts
 share adjustment in the schema. Prefix notes with a main-generated receipt or
 count label for human review. This label cannot serve as a reliable reporting

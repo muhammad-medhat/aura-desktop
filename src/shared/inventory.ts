@@ -60,7 +60,7 @@ export interface HistoryFilter {
 export interface OpeningInput {
   variantId: number
   quantityScaled: number
-  notes?: string
+  notes: string // required reason for a direct opening
 }
 export interface ReceiveStockInput {
   variantId: number

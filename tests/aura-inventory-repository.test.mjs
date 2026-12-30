@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { runMigrations } from '../src/main/database/migrate.ts'
 import { createInventoryRepository } from '../src/main/database/inventoryRepository.ts'
@@ -244,4 +247,130 @@ test('history preserves caller transactions, handles rollback and hides internal
   assert.equal(ok(repo.getHistory({variantId:2})).items.length,0)
   db.close()
   assert.deepEqual(repo.getHistory({variantId:2}),{ok:false,code:'FAILED'})
+})
+
+const admin = { actorId: 1, reauthorize: () => true }
+const opening = { variantId: 2, quantityScaled: 4, notes: '  جرد أول المدة  ' }
+const receipt = { variantId: 2, quantityScaled: 2, reason: '  Delivery  ' }
+
+test('direct opening records the employee and rejects any prior history, even depleted', t => {
+  const { repo } = setup(t)
+  const { movement, balance } = ok(repo.recordOpening(opening, admin))
+  assert.equal(movement.userId, 1)
+  assert.equal(movement.notes, 'جرد أول المدة')
+  assert.equal(movement.movementType, 'opening')
+  assert.equal(balance.quantityScaled, 4)
+  assert.equal(balance.latestMovementId, movement.id)
+  for (const variantId of [1, 2, 4]) {
+    assert.equal(repo.recordOpening({ ...opening, variantId }, admin).code, 'OPENING_NOT_FIRST')
+  }
+  assert.deepEqual(ok(repo.getHistory({ variantId: 2 })).items, [movement])
+})
+
+test('manual receipt may be first, preserves cost and prevents a later opening', t => {
+  const { repo, db } = setup(t)
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
+    SELECT 2,id,'manager01','Manager','fixture' FROM roles WHERE code='manager'`)
+  const result = ok(repo.receiveStock(receipt, { ...admin, actorId: 2 }))
+  assert.equal(result.movement.userId, 2)
+  assert.equal(result.movement.movementType, 'adjustment')
+  assert.equal(result.movement.notes, 'Receipt: Delivery')
+  assert.equal(result.balance.quantityScaled, 2)
+  assert.equal(repo.recordOpening(opening, admin).code, 'OPENING_NOT_FIRST')
+  assert.equal(db.prepare('SELECT cost_minor FROM product_variants WHERE id=2').get().cost_minor, 60)
+  assert.equal(db.prepare('SELECT count(*) n FROM purchases').get().n, 0)
+})
+
+test('fractional opening and delivery use exact scaled integers', t => {
+  const { repo, db } = setup(t)
+  db.exec(`INSERT INTO product_variants(id,product_id,unit_id,name_en,sku,cost_minor,price_minor)
+    SELECT 5,1,id,'Long','RG-M',50,100 FROM units WHERE code='m'`)
+  const places = ok(repo.getBalance(5)).unit.decimalPlaces
+  const quantityScaled = parseUnitQuantity('١٫٢٥٠', places)
+  ok(repo.recordOpening({ ...opening, variantId: 5, quantityScaled }, admin))
+  const change = ok(repo.receiveStock({ ...receipt, variantId: 5, quantityScaled: parseUnitQuantity('0.001', places) }, admin))
+  assert.equal(formatUnitQuantity(change.balance.quantityScaled, places), '1.251')
+  assert.deepEqual(change.balance, ok(repo.getBalance(5)))
+})
+
+test('both commands reject missing reasons, unsafe quantities and caller-controlled fields', t => {
+  const { repo } = setup(t)
+  for (const [post, input, key] of [[repo.recordOpening, opening, 'notes'], [repo.receiveStock, receipt, 'reason']]) {
+    for (const quantityScaled of [0, -1, 0.1, '1', null, NaN, Infinity, 2 ** 53]) {
+      assert.equal(post({ ...input, quantityScaled }, admin).code, 'INVALID_QUANTITY')
+    }
+    for (const value of [undefined, ' ', '\u200b', null]) {
+      assert.equal(post({ ...input, [key]: value }, admin).code, 'REASON_REQUIRED')
+    }
+    for (const extra of [{ userId: 1 }, { movementType: 'purchase' }, { [key]: 'x'.repeat(501) }, { [key]: 'a\0b' }]) {
+      assert.equal(post({ ...input, ...extra }, admin).code, 'INVALID_INPUT')
+    }
+  }
+  assert.equal(repo.receiveStock({ ...receipt, variantId: 1, quantityScaled: Number.MAX_SAFE_INTEGER }, admin).code, 'INVALID_QUANTITY')
+  assert.equal(ok(repo.getBalance(2)).latestMovementId, null)
+})
+
+test('authorization runs under lock and rejects missing, disabled or cashier actors', t => {
+  const { db, repo } = setup(t)
+  let locked = false
+  assert.equal(repo.receiveStock(receipt, {actorId: 1, reauthorize() {
+    locked = db.isTransaction
+    return false
+  }}).code, 'FORBIDDEN')
+  assert.equal(locked, true)
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash,is_active)
+    SELECT 2,id,'cashier01','Clerk','fixture',1 FROM roles WHERE code='cashier'
+    UNION ALL SELECT 3,id,'manager02','Manager','fixture',0 FROM roles WHERE code='manager'`)
+  for (const actorId of [2, 3, 999]) {
+    assert.equal(repo.recordOpening(opening, { ...admin, actorId }).code, 'FORBIDDEN')
+  }
+  assert.equal(ok(repo.getBalance(2)).latestMovementId, null)
+})
+
+test('missing and inactive dependencies cannot receive stock', t => {
+  const { db, repo } = setup(t)
+  assert.equal(repo.receiveStock({ ...receipt, variantId: 99 }, admin).code, 'NOT_FOUND')
+  db.exec('UPDATE product_variants SET is_active=0 WHERE id=2')
+  assert.equal(repo.receiveStock(receipt, admin).code, 'INACTIVE')
+  assert.equal(db.isTransaction, false)
+})
+
+test('nested writes preserve caller work and late failures roll back the inserted row', t => {
+  const { db, repo } = setup(t)
+  db.exec('BEGIN')
+  assert.equal(repo.receiveStock(receipt, admin).code, 'BUSY')
+  assert.equal(db.isTransaction, true)
+  db.exec(`ROLLBACK;
+    CREATE TEMP TRIGGER late_failure AFTER INSERT ON stock_movements
+    BEGIN SELECT RAISE(FAIL, 'internal'); END;`)
+  for (const result of [repo.recordOpening(opening, admin), repo.receiveStock(receipt, admin)]) {
+    assert.deepEqual(result, { ok: false, code: 'FAILED' })
+  }
+  assert.equal(db.isTransaction, false)
+  assert.equal(ok(repo.getBalance(2)).latestMovementId, null)
+  db.exec('DROP TRIGGER late_failure')
+  assert.equal(ok(repo.recordOpening(opening, admin)).balance.quantityScaled, 4)
+})
+
+test('competing writer sees BUSY and rechecks first movement after commit', t => {
+  const { db } = setup(t)
+  const dir = mkdtempSync(join(tmpdir(), 'aura-opening-'))
+  const path = join(dir, 'stock.db')
+  db.prepare('VACUUM INTO ?').run(path)
+  const first = new DatabaseSync(path)
+  const second = new DatabaseSync(path)
+  t.after(() => {
+    second.close()
+    first.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const repo = createInventoryRepository(second)
+  first.exec(`BEGIN IMMEDIATE;
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(2,1,'opening',7,'First count')`)
+  assert.equal(repo.recordOpening(opening, admin).code, 'BUSY')
+  assert.equal(second.isTransaction, false)
+  first.exec('COMMIT')
+  assert.equal(repo.recordOpening(opening, admin).code, 'OPENING_NOT_FIRST')
+  assert.equal(ok(repo.getBalance(2)).quantityScaled, 7)
 })

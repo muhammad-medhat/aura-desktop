@@ -1,7 +1,12 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { Page } from '../../shared/catalog'
-import type { BalanceFilter, HistoryFilter, InventoryResult, MovementType, StockBalance, StockMovement } from '../../shared/inventory'
+import type { BalanceFilter, HistoryFilter, InventoryResult, MovementType, OpeningInput, ReceiveStockInput, StockChange, StockBalance, StockMovement } from '../../shared/inventory'
 import { isUnitPrecision } from '../../shared/unitQuantity.ts'
+
+export interface InventoryWriteContext {
+  readonly actorId: number
+  readonly reauthorize: () => boolean
+}
 
 const keys = new Set(['categoryId', 'active', 'stock', 'search', 'limit', 'offset'])
 
@@ -94,7 +99,7 @@ function decode(r: Record<string, SQLOutputValue>): StockBalance {
   }
 }
 
-function read<T>(work: () => InventoryResult<T>): InventoryResult<T> {
+function attempt<T>(work: () => InventoryResult<T>): InventoryResult<T> {
   try {
     return work()
   } catch (error) {
@@ -107,7 +112,7 @@ function read<T>(work: () => InventoryResult<T>): InventoryResult<T> {
 // Main only. Inventory service authorization is required before exposing exact quantities.
 export function createInventoryRepository(db: DatabaseSync) {
   function getBalance(variantId: number): InventoryResult<StockBalance> {
-    return read<StockBalance>(() => {
+    return attempt<StockBalance>(() => {
       if (!validInteger(variantId, 1)) return { ok: false, code: 'INVALID_INPUT' }
       const row = db.prepare(projection + ' WHERE v.id=? AND b.variant_id=?').get(variantId, variantId)
       return row ? { ok: true, data: decode(row) } : { ok: false, code: 'NOT_FOUND' }
@@ -115,7 +120,7 @@ export function createInventoryRepository(db: DatabaseSync) {
   }
 
   function listBalances(filter: BalanceFilter = {}): InventoryResult<Page<StockBalance>> {
-    return read<Page<StockBalance>>(() => {
+    return attempt<Page<StockBalance>>(() => {
       if (!validFilter(filter)) return { ok: false, code: 'INVALID_INPUT' }
       const { search = '', categoryId, active, stock, limit = 25, offset = 0 } = filter
       const q = search.trim()
@@ -150,7 +155,7 @@ export function createInventoryRepository(db: DatabaseSync) {
   // The LEFT JOIN distinguishes a missing variant from an empty history
   // in a single snapshot. Archived variants retain their complete ledger.
   function getHistory(filter: HistoryFilter): InventoryResult<Page<StockMovement>> {
-    return read<Page<StockMovement>>(() => {
+    return attempt<Page<StockMovement>>(() => {
       if (!plainFields(filter, historyKeys) || !Object.hasOwn(filter, 'variantId')) {
         return { ok: false, code: 'INVALID_INPUT' }
       }
@@ -185,5 +190,95 @@ export function createInventoryRepository(db: DatabaseSync) {
     })
   }
 
-  return Object.freeze({ listBalances, getBalance, getHistory })
+  function addStock(
+    type: 'opening' | 'adjustment',
+    input: OpeningInput | ReceiveStockInput,
+    context: InventoryWriteContext
+  ): InventoryResult<StockChange> {
+    return attempt<StockChange>(() => {
+      const opening = type === 'opening'
+      const field = opening ? 'notes' : 'reason'
+      if (!plainFields(input, new Set(['variantId', 'quantityScaled', field])) ||
+          !Object.hasOwn(input, 'variantId') || !validInteger(input.variantId, 1)) {
+        return { ok: false, code: 'INVALID_INPUT' }
+      }
+      const { variantId, quantityScaled } = input
+      if (!Object.hasOwn(input, 'quantityScaled') || !validInteger(quantityScaled, 1)) {
+        return { ok: false, code: 'INVALID_QUANTITY' }
+      }
+      const raw = Object.getOwnPropertyDescriptor(input, field)?.value
+      if (typeof raw !== 'string' || !/[^\s\p{C}\p{M}]/u.test(raw)) {
+        return { ok: false, code: 'REASON_REQUIRED' }
+      }
+      const reason = raw.trim()
+      if (reason.length > 1000 || Array.from(reason).length > 500 ||
+          /[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(raw)) {
+        return { ok: false, code: 'INVALID_INPUT' }
+      }
+      const notes = opening ? reason : 'Receipt: ' + reason
+      const actorId = context?.actorId
+      if (!validInteger(actorId, 1) || typeof context.reauthorize !== 'function') {
+        return { ok: false, code: 'FORBIDDEN' }
+      }
+      if (db.isTransaction) return { ok: false, code: 'BUSY' }
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        // Main rechecks the captured session and edition under the writer lock.
+        if (context.reauthorize() !== true) {
+          db.exec('COMMIT') // Preserve session expiry audit events only.
+          return { ok: false, code: 'FORBIDDEN' }
+        }
+        if (!db.isTransaction) return { ok: false, code: 'FAILED' }
+        const actor = db.prepare(`
+          SELECT 1 FROM users u JOIN roles r ON r.id=u.role_id
+          WHERE u.id=? AND u.is_active=1 AND u.must_change_password=0
+            AND r.code IN ('admin','manager')`).get(actorId)
+        if (!actor) return { ok: false, code: 'FORBIDDEN' }
+        const before = getBalance(variantId)
+        if (!before.ok) return before
+        const { active, productId, latestMovementId, quantityScaled: current } = before.data
+        if (!active || db.prepare(`
+          SELECT 1 FROM products p JOIN categories c ON c.id=p.category_id
+          WHERE p.id=? AND c.is_active=0`).get(productId)) {
+          return { ok: false, code: 'INACTIVE' }
+        }
+        if (opening && latestMovementId !== null) return { ok: false, code: 'OPENING_NOT_FIRST' }
+        if (quantityScaled > Number.MAX_SAFE_INTEGER - current) {
+          return { ok: false, code: 'INVALID_QUANTITY' }
+        }
+        const row = db.prepare(`
+          INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+          VALUES(?,?,?,?,?) RETURNING *`).get(variantId, actorId, type, quantityScaled, notes)
+        if (!row) return { ok: false, code: 'FAILED' }
+        const movement = decodeMovement(row)
+        const after = getBalance(variantId)
+        if (!after.ok) return after
+        if (after.data.latestMovementId !== movement.id ||
+            after.data.quantityScaled !== current + quantityScaled) {
+          return { ok: false, code: 'FAILED' }
+        }
+        db.exec('COMMIT')
+        return { ok: true, data: { movement, balance: after.data } }
+      } finally {
+        if (db.isTransaction) {
+          try {
+            db.exec('ROLLBACK')
+          } catch (error) {
+            db.close()
+            throw error
+          }
+        }
+      }
+    })
+  }
+
+  function recordOpening(input: OpeningInput, context: InventoryWriteContext) {
+    return addStock('opening', input, context)
+  }
+
+  function receiveStock(input: ReceiveStockInput, context: InventoryWriteContext) {
+    return addStock('adjustment', input, context)
+  }
+
+  return Object.freeze({ listBalances, getBalance, getHistory, recordOpening, receiveStock })
 }

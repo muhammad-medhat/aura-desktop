@@ -80,14 +80,14 @@ async function readCheckout(): Promise<void> {
   // @ts-expect-error cashier lookup must omit exact stock
   void item.quantityScaled
 }
-inventory.recordOpening({ variantId: 1, quantityScaled: 1250 })
+inventory.recordOpening({ variantId: 1, notes: "Initial count", quantityScaled: 1250 })
 inventory.receiveStock({ variantId: 1, quantityScaled: 20, reason: 'Delivery' })
 inventory.recordDamage({ variantId: 1, quantityScaled: 1, reason: 'Broken clasp' })
 inventory.reconcileCount({ variantId: 1, countedQuantityScaled: 0,
   expectedLatestMovementId: balance.latestMovementId, reason: 'Physical count' })
 inventory.getHistory({ variantId: 1, movementType: 'sale', beforeId: 10 })
 // @ts-expect-error no actor supplied by renderer
-inventory.recordOpening({ variantId: 1, quantityScaled: 1, userId: 3 })
+inventory.recordOpening({ variantId: 1, notes: "Initial count", quantityScaled: 1, userId: 3 })
 // @ts-expect-error manual entry cannot impersonate a supplier purchase
 inventory.receiveStock({ variantId: 1, quantityScaled: 2, reason: 'Receipt', movementType: 'purchase' })
 // @ts-expect-error damage needs a reason
