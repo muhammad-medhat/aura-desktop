@@ -1,8 +1,46 @@
-# Aura POS 6.6.7 | Customer management service
+# Aura POS 6.6.8 | Customer integration checks
 
-Apply over 6.6.6. This update adds the synchronous main-process service for
-all seven CustomerBridge operations. Schema 17 is unchanged. No renderer,
-preload or IPC handlers are added here.
+Apply over 6.6.7. This package updates tests, verification tooling and documentation
+only. It leaves the application and schema 17 unchanged.
+
+## Verification
+
+From the project root with Node 24 and project dependencies installed, run
+
+    node scripts/verify-customers.cjs
+
+The runner checks the customer design and TypeScript contract, then calls
+verify-inventory.cjs for its ledger design checks, migration history, builds,
+type checks and all tests in tests/. The earlier catalog and inventory success
+messages are expected. Look for the final 6.6.8 success message and exit code 0.
+The customer and inventory design suites print their own totals.
+
+To run only the nine new tests, use
+
+    node --test tests/aura-customer-integration.test.mjs
+
+This focused suite is already included in the full run. If customerRepository.ts
+has uncommitted edits, inspect them with git diff and run the verification
+command against the same working tree before committing. Neither command
+stages, restores or commits any files.
+
+## Scenarios
+
+- Two worker threads use independent SQLite connections and real employee
+  logins. A shared gate releases writers after authorization. Either can win.
+- Equivalent phone formats collide across registrations and edits. Unrelated
+  registrations with null phones can both succeed. Simultaneous edits of the
+  same snapshot produce one success and one stale-record response.
+- A role downgrade after preflight blocks a pending write. Injected SQLite
+  failures verify rollback and release of the writer lock on all four writes.
+- Linked invoice fixtures exercise discounted sales, split payments, returns,
+  partial refunds, ledger integrity and historical snapshots after reopening.
+  SQL creates the source invoices. Customer operations use the service.
+- Standard and Pro sessions verify checkout field restrictions, active-only
+  results, hidden phone digits, disabled sales access and lock handling.
+
+The tests create temporary WAL databases and remove them on completion.
+They cover the main process, not renderer screens or the IPC transport.
 
 ## Service setup and registration
 
@@ -280,17 +318,3 @@ existing requireCheckout with database-derived totals and a verified linked
 customer for credit. Do not apply the new-sale check to returns. Reject locked,
 signed-out, password-change-required or replaced sessions with FORBIDDEN.
 Pro checks use the existing preview policy. This design adds no licensing logic.
-
-## Verification and next steps
-
-From the project root with Node 24 and installed dependencies run
-
-    node --test docs/customers/customer-design.test.mjs
-    npx --no-install tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --types node docs/customers/repository.contract.ts
-    npm run typecheck
-
-    node --test tests/aura-customer-repository.test.mjs tests/aura-customer-reads.test.mjs
-    node --test tests/aura-customer-service.test.mjs
-    node scripts/verify-inventory.cjs
-
-Tests use temporary SQLite databases. Next run customer integration and concurrency tests. Design reference examples remain independent of runtime code.
