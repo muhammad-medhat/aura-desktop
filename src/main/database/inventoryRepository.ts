@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { Page } from '../../shared/catalog'
-import type { BalanceFilter, HistoryFilter, InventoryResult, MovementType, OpeningInput, ReceiveStockInput, StockChange, StockBalance, StockMovement } from '../../shared/inventory'
+import type { BalanceFilter, DamageInput, HistoryFilter, InventoryResult, MovementType, OpeningInput, ReceiveStockInput, ReconcileCountInput, StockChange, StockBalance, StockMovement } from '../../shared/inventory'
 import { isUnitPrecision } from '../../shared/unitQuantity.ts'
 
 export interface InventoryWriteContext {
@@ -190,21 +190,34 @@ export function createInventoryRepository(db: DatabaseSync) {
     })
   }
 
-  function addStock(
-    type: 'opening' | 'adjustment',
-    input: OpeningInput | ReceiveStockInput,
-    context: InventoryWriteContext
+  function postMovement(
+    ...[type, input, context]:
+      | ['opening', OpeningInput, InventoryWriteContext]
+      | ['adjustment', ReceiveStockInput, InventoryWriteContext]
+      | ['damage', DamageInput, InventoryWriteContext]
+      | ['count', ReconcileCountInput, InventoryWriteContext]
   ): InventoryResult<StockChange> {
     return attempt<StockChange>(() => {
       const opening = type === 'opening'
+      const counting = type === 'count'
       const field = opening ? 'notes' : 'reason'
-      if (!plainFields(input, new Set(['variantId', 'quantityScaled', field])) ||
+      const allowed = counting
+        ? ['variantId', 'countedQuantityScaled', 'expectedLatestMovementId', field]
+        : ['variantId', 'quantityScaled', field]
+      if (!plainFields(input, new Set(allowed)) ||
           !Object.hasOwn(input, 'variantId') || !validInteger(input.variantId, 1)) {
         return { ok: false, code: 'INVALID_INPUT' }
       }
-      const { variantId, quantityScaled } = input
-      if (!Object.hasOwn(input, 'quantityScaled') || !validInteger(quantityScaled, 1)) {
+      const { variantId } = input
+      const quantityScaled = counting ? input.countedQuantityScaled : input.quantityScaled
+      if (!Object.hasOwn(input, counting ? 'countedQuantityScaled' : 'quantityScaled') ||
+          !validInteger(quantityScaled, counting ? 0 : 1)) {
         return { ok: false, code: 'INVALID_QUANTITY' }
+      }
+      const expected = counting ? input.expectedLatestMovementId : null
+      if (counting && (!Object.hasOwn(input, 'expectedLatestMovementId') ||
+          (expected !== null && !validInteger(expected, 1)))) {
+        return { ok: false, code: 'INVALID_INPUT' }
       }
       const raw = Object.getOwnPropertyDescriptor(input, field)?.value
       if (typeof raw !== 'string' || !/[^\s\p{C}\p{M}]/u.test(raw)) {
@@ -215,7 +228,7 @@ export function createInventoryRepository(db: DatabaseSync) {
           /[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u.test(raw)) {
         return { ok: false, code: 'INVALID_INPUT' }
       }
-      const notes = opening ? reason : 'Receipt: ' + reason
+      const notes = counting ? 'Count: ' + reason : type === 'adjustment' ? 'Receipt: ' + reason : reason
       const actorId = context?.actorId
       if (!validInteger(actorId, 1) || typeof context.reauthorize !== 'function') {
         return { ok: false, code: 'FORBIDDEN' }
@@ -243,18 +256,25 @@ export function createInventoryRepository(db: DatabaseSync) {
           return { ok: false, code: 'INACTIVE' }
         }
         if (opening && latestMovementId !== null) return { ok: false, code: 'OPENING_NOT_FIRST' }
-        if (quantityScaled > Number.MAX_SAFE_INTEGER - current) {
+        // Decide the sign in main and check availability under the same writer lock.
+        // Check history before equality. Offset movements can restore the original quantity.
+        if (counting && latestMovementId !== expected) return { ok: false, code: 'STALE_STOCK' }
+        const delta = counting ? quantityScaled - current : type === 'damage' ? -quantityScaled : quantityScaled
+        if (delta === 0) return { ok: false, code: 'NO_CHANGE' }
+        const movementType = counting ? 'adjustment' : type
+        if (delta < -current) return { ok: false, code: 'INSUFFICIENT_STOCK' }
+        if (delta > Number.MAX_SAFE_INTEGER - current) {
           return { ok: false, code: 'INVALID_QUANTITY' }
         }
         const row = db.prepare(`
           INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
-          VALUES(?,?,?,?,?) RETURNING *`).get(variantId, actorId, type, quantityScaled, notes)
+          VALUES(?,?,?,?,?) RETURNING *`).get(variantId, actorId, movementType, delta, notes)
         if (!row) return { ok: false, code: 'FAILED' }
         const movement = decodeMovement(row)
         const after = getBalance(variantId)
         if (!after.ok) return after
         if (after.data.latestMovementId !== movement.id ||
-            after.data.quantityScaled !== current + quantityScaled) {
+            after.data.quantityScaled !== current + delta) {
           return { ok: false, code: 'FAILED' }
         }
         db.exec('COMMIT')
@@ -273,12 +293,22 @@ export function createInventoryRepository(db: DatabaseSync) {
   }
 
   function recordOpening(input: OpeningInput, context: InventoryWriteContext) {
-    return addStock('opening', input, context)
+    return postMovement('opening', input, context)
   }
 
   function receiveStock(input: ReceiveStockInput, context: InventoryWriteContext) {
-    return addStock('adjustment', input, context)
+    return postMovement('adjustment', input, context)
   }
 
-  return Object.freeze({ listBalances, getBalance, getHistory, recordOpening, receiveStock })
+  function recordDamage(input: DamageInput, context: InventoryWriteContext) {
+    return postMovement('damage', input, context)
+  }
+
+  function reconcileCount(input: ReconcileCountInput, context: InventoryWriteContext) {
+    return postMovement('count', input, context)
+  }
+
+  return Object.freeze({
+    listBalances, getBalance, getHistory, recordOpening, receiveStock, recordDamage, reconcileCount
+  })
 }

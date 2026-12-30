@@ -374,3 +374,222 @@ test('competing writer sees BUSY and rechecks first movement after commit', t =>
   assert.equal(repo.recordOpening(opening, admin).code, 'OPENING_NOT_FIRST')
   assert.equal(ok(repo.getBalance(2)).quantityScaled, 7)
 })
+
+const damage = { variantId: 1, quantityScaled: 1, reason: '  كسر أثناء النقل  ' }
+
+test('damage records a signed movement, trimmed reason and trusted employee, preserving history', t => {
+  const { db, repo } = setup(t)
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
+    SELECT 2,id,'stockmanager','Manager','fixture' FROM roles WHERE code='manager'`)
+  const previous = ok(repo.getHistory({ variantId: 1 })).items
+  const { movement, balance } = ok(repo.recordDamage(damage, { ...admin, actorId: 2 }))
+  assert.equal(movement.movementType, 'damage')
+  assert.equal(movement.notes, 'كسر أثناء النقل')
+  assert.equal(movement.userId, 2)
+  assert.equal(movement.quantityChangeScaled, -1)
+  assert.equal(balance.latestMovementId, movement.id)
+  assert.equal(balance.quantityScaled, 1)
+  assert.deepEqual(ok(repo.getHistory({ variantId: 1 })).items, [movement, ...previous])
+  assert.deepEqual(ok(repo.getHistory({ variantId: 1, movementType: 'damage' })).items, [movement])
+})
+
+test('fractional damage crosses the threshold, permits exact depletion and stops at zero', t => {
+  const { repo } = setup(t)
+  const places = ok(repo.getBalance(3)).unit.decimalPlaces
+  const deduct = text => repo.recordDamage({
+    ...damage, variantId: 3, quantityScaled: parseUnitQuantity(text, places)
+  }, admin)
+  const first = ok(deduct('٠٫٧٥١'))
+  assert.equal(first.movement.quantityChangeScaled, -751)
+  assert.equal(formatUnitQuantity(first.balance.quantityScaled, places), '0.499')
+  assert.equal(first.balance.isLowStock, true)
+  assert.equal(deduct('0.500').code, 'INSUFFICIENT_STOCK')
+  assert.deepEqual(ok(repo.getBalance(3)), first.balance)
+  const last = ok(deduct('0.499'))
+  assert.equal(last.balance.quantityScaled, 0)
+  assert.equal(deduct('0.001').code, 'INSUFFICIENT_STOCK')
+  assert.deepEqual(ok(repo.getBalance(3)), last.balance)
+  assert.equal(repo.recordDamage({ ...damage, variantId: 2 }, admin).code, 'INSUFFICIENT_STOCK')
+  assert.equal(ok(repo.getBalance(2)).latestMovementId, null)
+})
+
+test('damage requires a positive magnitude, visible reason and trusted fields', t => {
+  const { repo } = setup(t)
+  const before = ok(repo.getBalance(1))
+  const post = fields => repo.recordDamage({ ...damage, ...fields }, admin).code
+  for (const quantityScaled of [0, -1, 0.5, '1', NaN, Infinity, 2 ** 53, undefined]) {
+    assert.equal(post({ quantityScaled }), 'INVALID_QUANTITY')
+  }
+  for (const reason of [null, undefined, '', '  ', '\u200b']) {
+    assert.equal(post({ reason }), 'REASON_REQUIRED')
+  }
+  for (const fields of [{ userId: 8 }, { movementType: 'sale' }, { reason: 'x'.repeat(501) }, { reason: 'a\0b' }]) {
+    assert.equal(post(fields), 'INVALID_INPUT')
+  }
+  assert.deepEqual(ok(repo.getBalance(1)), before)
+})
+
+test('damage rejects denied sessions, unknown employees, missing and archived items', t => {
+  const { db, repo } = setup(t)
+  assert.equal(repo.recordDamage(damage, { ...admin, reauthorize: () => false }).code, 'FORBIDDEN')
+  assert.equal(repo.recordDamage(damage, { ...admin, actorId: 99 }).code, 'FORBIDDEN')
+  assert.equal(repo.recordDamage({ ...damage, variantId: 99 }, admin).code, 'NOT_FOUND')
+  db.exec('UPDATE product_variants SET is_active=0 WHERE id=4')
+  assert.equal(repo.recordDamage({ ...damage, variantId: 4 }, admin).code, 'INACTIVE')
+  assert.equal(db.isTransaction, false)
+  assert.equal(ok(repo.getBalance(1)).quantityScaled, 2)
+})
+
+test('damage preserves an outer transaction and rolls back after an insert failure', t => {
+  const { db, repo } = setup(t)
+  const before = ok(repo.getBalance(1))
+  db.exec('BEGIN')
+  assert.equal(repo.recordDamage(damage, admin).code, 'BUSY')
+  assert.equal(db.isTransaction, true)
+  db.exec(`ROLLBACK;
+    CREATE TEMP TRIGGER reject_damage AFTER INSERT ON stock_movements
+    WHEN NEW.movement_type='damage' BEGIN SELECT RAISE(FAIL,'private error'); END;`)
+  assert.deepEqual(repo.recordDamage(damage, admin), { ok: false, code: 'FAILED' })
+  assert.equal(db.isTransaction, false)
+  assert.deepEqual(ok(repo.getBalance(1)), before)
+  assert.deepEqual(ok(repo.getHistory({ variantId: 1, movementType: 'damage' })).items, [])
+  db.exec('DROP TRIGGER reject_damage')
+  assert.equal(ok(repo.recordDamage(damage, admin)).balance.quantityScaled, 1)
+})
+
+test('damage rechecks available stock after a competing sale commits', t => {
+  const { db } = setup(t)
+  const dir = mkdtempSync(join(tmpdir(), 'aura-damage-'))
+  const path = join(dir, 'stock.db')
+  db.prepare('VACUUM INTO ?').run(path)
+  const seller = new DatabaseSync(path)
+  const manager = new DatabaseSync(path)
+  t.after(() => {
+    manager.close()
+    seller.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const repo = createInventoryRepository(manager)
+  const request = { ...damage, quantityScaled: 2 }
+  seller.exec(`BEGIN IMMEDIATE;
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+    VALUES(1,1,'sale',-1)`)
+  assert.equal(repo.recordDamage(request, admin).code, 'BUSY')
+  seller.exec('COMMIT')
+  assert.equal(repo.recordDamage(request, admin).code, 'INSUFFICIENT_STOCK')
+  assert.equal(ok(repo.getBalance(1)).quantityScaled, 1)
+  assert.equal(ok(repo.recordDamage(damage, admin)).balance.quantityScaled, 0)
+})
+
+function countRequest(repo, variantId, countedQuantityScaled) {
+  const { latestMovementId } = ok(repo.getBalance(variantId))
+  return { variantId, countedQuantityScaled, expectedLatestMovementId: latestMovementId, reason: '  جرد فعلي  ' }
+}
+
+test('physical count posts only the difference, tracks the employee and preserves history', t => {
+  const { repo, db } = setup(t)
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
+    SELECT 2,id,'counter','Counter','fixture' FROM roles WHERE code='manager'`)
+  const manager = { ...admin, actorId: 2 }
+  const history = ok(repo.getHistory({ variantId: 1 })).items
+  const request = countRequest(repo, 1, 7)
+  const up = ok(repo.reconcileCount(request, manager))
+  assert.equal(up.movement.quantityChangeScaled, 5)
+  assert.equal(up.movement.movementType, 'adjustment')
+  assert.equal(up.movement.notes, 'Count: جرد فعلي')
+  assert.equal(up.movement.userId, 2)
+  assert.equal(up.balance.quantityScaled, 7)
+  assert.equal(repo.reconcileCount(request, manager).code, 'STALE_STOCK')
+  const down = ok(repo.reconcileCount(countRequest(repo, 1, 0), manager))
+  assert.equal(down.movement.quantityChangeScaled, -7)
+  assert.equal(down.balance.quantityScaled, 0)
+  assert.deepEqual(ok(repo.getHistory({ variantId: 1 })).items, [down.movement, up.movement, ...history])
+})
+
+test('fractional recounts are exact and a matching count leaves the movement ID unchanged', t => {
+  const { repo } = setup(t)
+  const target = parseUnitQuantity('٠٫٤٨٠', 3)
+  const change = ok(repo.reconcileCount(countRequest(repo, 3, target), admin))
+  assert.equal(change.movement.quantityChangeScaled, -770)
+  assert.equal(change.balance.quantityScaled, 480)
+  assert.equal(repo.reconcileCount(countRequest(repo, 3, target), admin).code, 'NO_CHANGE')
+  assert.deepEqual(ok(repo.getBalance(3)), change.balance)
+})
+
+test('null means no history and unrelated variants do not invalidate a count', t => {
+  const { repo } = setup(t)
+  const first = countRequest(repo, 2, 3)
+  assert.equal(first.expectedLatestMovementId, null)
+  assert.equal(repo.reconcileCount(countRequest(repo, 2, 0), admin).code, 'NO_CHANGE')
+  ok(repo.recordDamage(damage, admin))
+  assert.equal(ok(repo.reconcileCount(first, admin)).movement.quantityChangeScaled, 3)
+  assert.equal(repo.reconcileCount(first, admin).code, 'STALE_STOCK')
+  assert.equal(repo.recordOpening(opening, admin).code, 'OPENING_NOT_FIRST')
+})
+
+test('counts require explicit tokens, valid quantities, visible reasons and authorization', t => {
+  const { repo } = setup(t)
+  const request = countRequest(repo, 1, 5)
+  const post = extra => repo.reconcileCount({ ...request, ...extra }, admin).code
+  for (const expectedLatestMovementId of [undefined, -1, 0, 1.1, '1', 2 ** 53]) {
+    assert.equal(post({ expectedLatestMovementId }), 'INVALID_INPUT')
+  }
+  const missing = { ...request }
+  delete missing.expectedLatestMovementId
+  assert.equal(repo.reconcileCount(missing, admin).code, 'INVALID_INPUT')
+  for (const countedQuantityScaled of [-1, 0.5, NaN, Infinity, '2', 2 ** 53, null]) {
+    assert.equal(post({ countedQuantityScaled }), 'INVALID_QUANTITY')
+  }
+  for (const reason of [undefined, null, ' ', '\u200b']) assert.equal(post({ reason }), 'REASON_REQUIRED')
+  for (const extra of [{ reason: 'x'.repeat(501) }, { userId: 1 }, { quantityScaled: 3 }]) {
+    assert.equal(post(extra), 'INVALID_INPUT')
+  }
+  assert.equal(repo.reconcileCount(request, { ...admin, reauthorize: () => false }).code, 'FORBIDDEN')
+  assert.equal(repo.reconcileCount(request, { ...admin, actorId: 99 }).code, 'FORBIDDEN')
+  assert.equal(ok(repo.getBalance(1)).latestMovementId, request.expectedLatestMovementId)
+})
+
+test('a count rolls back a late failure and never takes ownership of a caller transaction', t => {
+  const { repo, db } = setup(t)
+  const request = countRequest(repo, 1, 0)
+  const before = ok(repo.getBalance(1))
+  db.exec('BEGIN')
+  assert.equal(repo.reconcileCount(request, admin).code, 'BUSY')
+  assert.equal(db.isTransaction, true)
+  db.exec(`ROLLBACK;
+    CREATE TEMP TRIGGER fail_count AFTER INSERT ON stock_movements
+    BEGIN SELECT RAISE(FAIL,'private error'); END;`)
+  assert.deepEqual(repo.reconcileCount(request, admin), { ok: false, code: 'FAILED' })
+  assert.equal(db.isTransaction, false)
+  assert.deepEqual(ok(repo.getBalance(1)), before)
+  db.exec('DROP TRIGGER fail_count')
+  assert.equal(ok(repo.reconcileCount(request, admin)).balance.quantityScaled, 0)
+})
+
+test('two writers cannot reconcile stale counts even after offsetting movements', t => {
+  const { db } = setup(t)
+  const dir = mkdtempSync(join(tmpdir(), 'aura-count-'))
+  const path = join(dir, 'stock.db')
+  db.prepare('VACUUM INTO ?').run(path)
+  const a = new DatabaseSync(path)
+  const b = new DatabaseSync(path)
+  t.after(() => {
+    a.close()
+    b.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const first = createInventoryRepository(a)
+  const second = createInventoryRepository(b)
+  const stale = countRequest(second, 1, 4)
+  a.exec('BEGIN IMMEDIATE')
+  assert.equal(second.reconcileCount(stale, admin).code, 'BUSY')
+  a.exec('ROLLBACK')
+  ok(first.reconcileCount(countRequest(first, 1, 3), admin))
+  assert.equal(second.reconcileCount(stale, admin).code, 'STALE_STOCK')
+  const restored = ok(first.recordDamage(damage, admin)).balance
+  assert.equal(restored.quantityScaled, 2)
+  assert.equal(second.reconcileCount(stale, admin).code, 'STALE_STOCK')
+  assert.equal(second.reconcileCount({ ...stale, countedQuantityScaled: 2 }, admin).code, 'STALE_STOCK')
+  assert.deepEqual(ok(second.getBalance(1)), restored)
+  assert.equal(ok(second.reconcileCount(countRequest(second, 1, 4), admin)).balance.quantityScaled, 4)
+})

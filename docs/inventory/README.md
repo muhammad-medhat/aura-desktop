@@ -10,7 +10,7 @@ The checks use temporary databases. They verify the existing schema and selected
 
 ## Boundaries
 
-As of 6.5.4, createInventoryRepository(db) in src/main/database/inventoryRepository.ts supports balance reads, history, direct opening and manual receiving.
+As of 6.5.6, createInventoryRepository(db) in src/main/database/inventoryRepository.ts supports balance reads, history, direct opening, manual receiving, damage deductions and physical counts.
 Use synchronous node:sqlite on the supplied connection. Keep src/shared/inventory.ts
 as the asynchronous bridge contract. The service will own permissions, session
 identity and error translation. IPC will verify sender and request shape.
@@ -91,7 +91,10 @@ Example for cord at precision 3 with threshold 500
 | Damaged length | −1000 | 0.500 |
 | Physical count of 0.480 m | −20 | 0.480 |
 
-Capture latestMovementId when counting begins. Under the write lock compare
+Pass the observed absolute quantity as countedQuantityScaled, including zero.
+For example, counting 480 scaled units against 500 records one adjustment of −20.
+The repository stores the employee ID and prefixes the reason with "Count: ".
+Capture latestMovementId as expectedLatestMovementId when counting begins. Under the write lock compare
 the supplied token strictly, including null. Missing token is INVALID_INPUT.
 A mismatch gives STALE_STOCK even if stock returned to its earlier total.
 Refresh and recount. A matching token with equal quantity gives NO_CHANGE.
