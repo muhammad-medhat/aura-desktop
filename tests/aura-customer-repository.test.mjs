@@ -154,3 +154,127 @@ test('contending registration retries against the committed unique index', t=>{
     assert.equal(rows(db).length,1)
   } finally { other.close() }
 })
+
+function edit(expected, changes = {}) {
+  const { name, phone, address, notes } = expected
+  return { mode:'edit', expected, values:{ name, phone, address, notes, ...changes } }
+}
+
+test('profile edits normalize all fields and retain identity and creation time', t => {
+  const { db, save } = fixture(t)
+  const old = save(input('01234567890'),admin).data
+  const result = save(edit(old, { name:'  منى Mona ', phone:'٠١٢ ٣٤٥٦-٧٨٩٠', address:'  Alexandria ', notes:' ' }),admin)
+  assert.deepEqual(result,{ok:true,data:{...old,name:'منى Mona',address:'Alexandria',notes:null}})
+  const updated = save(edit(result.data,{phone:'۰۰۲۰ ۱۲۳۴۵۶۷۸۹۰'}),admin).data
+  assert.equal(updated.phone,'+201234567890')
+  assert.equal(save(edit(updated,{phone:''}),admin).data.phone,null)
+  assert.equal(rows(db).length,1)
+})
+
+test('edits cannot claim another active or archived customer phone', t => {
+  const { db,save } = fixture(t)
+  const target = save(input(null),admin).data
+  const owner = save(input('01234567890'),admin).data
+  for (const active of [1,0]) {
+    db.prepare('UPDATE customers SET is_active=? WHERE id=?').run(active,owner.id)
+    const before = rows(db)
+    assert.equal(save(edit(target,{name:'Changed',phone:'٠١٢٣٤٥٦٧٨٩٠'}),admin).code,'DUPLICATE_PHONE')
+    assert.deepEqual(rows(db),before)
+  }
+  assert.equal(save(edit(owner),admin).code,'STALE_RECORD')
+  assert.equal(save(edit({...owner,active:false}),admin).code,'INACTIVE')
+  assert.equal(save(edit({...owner,id:999}),admin).code,'NOT_FOUND')
+})
+
+test('all snapshot fields participate in optimistic concurrency including nulls', t => {
+  const { db,save } = fixture(t)
+  const old = save(input(null),admin).data
+  const before = rows(db)
+  for (const patch of [{name:'Else'},{address:''},{notes:null},{phone:'1234567'},{active:false},{createdAt:'old'}]) {
+    assert.equal(save(edit({...old,...patch},{name:'Overwrite'}),admin).code,'STALE_RECORD')
+  }
+  assert.deepEqual(rows(db),before)
+})
+
+test('competing editors see BUSY then STALE_RECORD and must reload', t => {
+  const { db, file,save } = fixture(t,false,true)
+  const first = save(input(null),admin).data
+  const other = new DatabaseSync(file)
+  try {
+    const repo = createCustomerRepository(other)
+    const loaded = repo.getCustomer(first.id).data
+    const pending = edit(loaded,{address:'Second'})
+    db.exec('BEGIN IMMEDIATE')
+    assert.equal(repo.saveCustomer(pending,admin).code,'BUSY')
+    db.exec('ROLLBACK')
+    const winner = save(edit(first,{notes:'First'}),admin).data
+    assert.equal(repo.saveCustomer(pending,admin).code,'STALE_RECORD')
+    assert.deepEqual(repo.getCustomer(first.id).data,winner)
+    const fresh = repo.getCustomer(first.id).data
+    assert.deepEqual(repo.saveCustomer(edit(fresh,{address:'Second'}),admin).data,{...winner,address:'Second'})
+  } finally { other.close() }
+})
+
+test('malformed snapshots, extra fields, invalid values and denied edits are harmless', t => {
+  const { db,save } = fixture(t)
+  const old = save(input(null),admin).data
+  const before = rows(db)
+  const request = edit(old,{name:'Edited'})
+  let accessed = false
+  for (const expected of [null,{}, {...old,id:0}, {...old,active:1}, {...old,notes:42},
+    {...old,actorId:1}, {...old,get phone(){ accessed=true; return null }}, new Proxy(old,{})]) {
+    assert.equal(save({...request,expected},admin).code,'INVALID_INPUT')
+  }
+  assert.equal(accessed,false)
+  for (const patch of [{name:' '},{name:'\u200b'},{id:4},{active:false},{address:'x'.repeat(301)},
+    {notes:'x'.repeat(1001)},{notes:'a\0b'}]) assert.equal(save(edit(old,patch),admin).code,'INVALID_INPUT')
+  assert.equal(save(edit(old,{phone:'12x'}),admin).code,'INVALID_PHONE')
+  assert.equal(save(request,{...admin,actorId:2}).code,'FORBIDDEN')
+  assert.equal(save(request,{...admin,reauthorize:()=>!db.isTransaction}).code,'FORBIDDEN')
+  assert.deepEqual(rows(db),before)
+})
+
+test('edits preserve caller transactions and roll back late errors and unexpected trigger changes', t => {
+  const { db,save } = fixture(t)
+  const old = save(input('1234567'),admin).data
+  const before = rows(db)
+  const request = edit(old,{name:'Edited',phone:'7654321'})
+  db.exec('BEGIN')
+  assert.equal(save(request,admin).code,'BUSY')
+  assert.equal(db.isTransaction,true)
+  db.exec('ROLLBACK')
+  for (const sql of ["SELECT RAISE(FAIL,'internal detail')","UPDATE customers SET notes='unexpected' WHERE id=NEW.id"]) {
+    db.exec(`CREATE TEMP TRIGGER late_edit AFTER UPDATE OF name ON customers BEGIN ${sql}; END`)
+    assert.deepEqual(save(request,admin),{ok:false,code:'FAILED'})
+    assert.equal(db.isTransaction,false)
+    assert.deepEqual(rows(db),before)
+    db.exec('DROP TRIGGER late_edit')
+  }
+  assert.equal(save(request,admin).ok,true)
+})
+
+test('renaming a customer preserves the invoice, item, payment, stock and debt after reopen', t => {
+  const {db,file,save} = fixture(t,false,true)
+  const old = save(input('1234567'),admin).data
+  db.prepare("INSERT INTO sales(invoice_no,customer_id,customer_name,user_id) VALUES('S1',?,?,1)").run(old.id,old.name)
+  db.exec(`INSERT INTO products(id,name_en) VALUES(1,'Ring');
+    INSERT INTO product_variants(id,product_id,unit_id,sku,cost_minor,price_minor)
+      SELECT 1,1,id,'R',50,100 FROM units WHERE code='pcs';
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+      VALUES(1,1,'opening',3),(1,1,'sale',-2);
+    INSERT INTO sale_items(sale_id,variant_id,movement_id,sku,item_name,unit_code,quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor)
+      VALUES(1,1,2,'R','Ring','pcs',2,100,50,200);
+    INSERT INTO payments(sale_id,user_id,direction,method,amount_minor) VALUES(1,1,'receipt','cash',80)`)
+  const history = conn => ['sales','sale_items','payments','stock_movements','sale_balances','customer_balances']
+    .map(table => conn.prepare('SELECT * FROM '+table+' ORDER BY 1').all())
+  const before = history(db)
+  assert.equal(before.at(-1)[0].balance_minor,120)
+  assert.equal(save(edit(old,{name:'New name',phone:'7654321'}),admin).ok,true)
+  const reopened = new DatabaseSync(file,{readOnly:true})
+  try {
+    assert.equal(rows(reopened)[0].name,'New name')
+    assert.equal(reopened.prepare('SELECT customer_name FROM sales').get().customer_name,old.name)
+    assert.deepEqual(history(reopened),before)
+    assert.deepEqual(reopened.prepare('PRAGMA foreign_key_check').all(),[])
+  } finally { reopened.close() }
+})

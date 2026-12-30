@@ -1,4 +1,5 @@
 import { createCustomerReads } from './customerReads.ts'
+import { isProxy } from 'node:util/types'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Customer, CustomerResult, SaveCustomerInput } from '../../shared/customers'
 import { normalizeCustomerPhone } from './customerPhone.ts'
@@ -9,7 +10,7 @@ export interface CustomerWriteContext {
 }
 
 function exact(input: unknown, keys: string[]): boolean {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return false
+  if (!input || typeof input !== 'object' || isProxy(input) || Array.isArray(input)) return false
   const proto = Object.getPrototypeOf(input)
   if (proto !== null && proto !== Object.prototype) return false
   return Reflect.ownKeys(input).length === keys.length && keys.every(key => {
@@ -27,18 +28,33 @@ function clean(raw: unknown, max: number): string | null | undefined {
   return text
 }
 
-type Registration = Extract<SaveCustomerInput, { mode: 'create' }>
+const profileKeys = ['name','phone','address','notes']
+const snapshotKeys = ['id','name','phone','address','notes','active','createdAt'] as const
+
+function validSnapshot(value: Customer): boolean {
+  return exact(value, [...snapshotKeys]) &&
+    Number.isSafeInteger(value.id) && value.id > 0 &&
+    typeof value.active === 'boolean' && typeof value.createdAt === 'string' &&
+    typeof value.name === 'string' &&
+    [value.phone,value.address,value.notes].every(v => v === null || typeof v === 'string')
+}
 
 // Trusted main-process context only. The service owns session and edition checks.
 export function createCustomerRepository(db: DatabaseSync) {
-  function saveCustomer(input: Registration, context: CustomerWriteContext): CustomerResult<Customer> {
+  const reads = createCustomerReads(db)
+
+  function saveCustomer(input: SaveCustomerInput, context: CustomerWriteContext): CustomerResult<Customer> {
     try {
       const actorId = context?.actorId
       if (!Number.isSafeInteger(actorId) || actorId < 1 || typeof context.reauthorize !== 'function') {
         return { ok:false, code:'FORBIDDEN' }
       }
-      if (!exact(input, ['mode','values']) || input.mode !== 'create' ||
-          !exact(input.values, ['name','phone','address','notes'])) {
+      if (!(exact(input, ['mode','values']) && input.mode === 'create') &&
+          !(exact(input, ['mode','values','expected']) && input.mode === 'edit' && validSnapshot(input.expected))) {
+        return { ok:false, code:'INVALID_INPUT' }
+      }
+      const expected = input.mode === 'edit' ? { ...input.expected } : null
+      if (!exact(input.values, profileKeys)) {
         return { ok:false, code:'INVALID_INPUT' }
       }
       const name = clean(input.values.name, 150)
@@ -58,21 +74,35 @@ export function createCustomerRepository(db: DatabaseSync) {
         if (!db.prepare(`SELECT 1 FROM users u JOIN roles r ON u.role_id=r.id
             WHERE u.id=? AND u.is_active=1 AND u.must_change_password=0
             AND r.code IN ('admin','manager')`).get(actorId)) return { ok:false, code:'FORBIDDEN' }
-        const row = db.prepare(`INSERT INTO customers(name,phone,address,notes)
-          VALUES(?,?,?,?) ON CONFLICT(phone) WHERE phone IS NOT NULL DO NOTHING
-          RETURNING id,created_at`).get(name, phone, address, notes)
-        if (!row) {
-          if (phone && db.prepare('SELECT 1 FROM customers WHERE phone=?').get(phone)) {
-            return { ok:false, code:'DUPLICATE_PHONE' }
+        // BEGIN IMMEDIATE keeps the snapshot comparison and update together.
+        if (expected) {
+          const current = reads.getCustomer(expected.id)
+          if (!current.ok) return current
+          if (snapshotKeys.some(key => current.data[key] !== expected[key])) {
+            return { ok:false, code:'STALE_RECORD' }
           }
+          if (!current.data.active) return { ok:false, code:'INACTIVE' }
+        }
+        // Archived customers still own their numbers. Schema 16 also enforces uniqueness.
+        if (phone && db.prepare('SELECT 1 FROM customers WHERE phone=? AND id IS NOT ?')
+          .get(phone, expected?.id ?? null)) return { ok:false, code:'DUPLICATE_PHONE' }
+
+        const row = expected
+          ? db.prepare(`UPDATE customers SET name=?,phone=?,address=?,notes=?
+              WHERE id=? AND is_active=1 RETURNING id`).get(name, phone, address, notes, expected.id)
+          : db.prepare(`INSERT INTO customers(name,phone,address,notes)
+              VALUES(?,?,?,?) RETURNING id`).get(name, phone, address, notes)
+        if (!row || typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id < 1) {
           return { ok:false, code:'FAILED' }
         }
-        const { id, created_at: createdAt } = row
-        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 || typeof createdAt !== 'string') {
+        const saved = reads.getCustomer(row.id)
+        if (!saved.ok || !saved.data.active || saved.data.name !== name || saved.data.phone !== phone ||
+            saved.data.address !== address || saved.data.notes !== notes ||
+            (expected && (saved.data.id !== expected.id || saved.data.createdAt !== expected.createdAt))) {
           return { ok:false, code:'FAILED' }
         }
         db.exec('COMMIT')
-        return { ok:true, data:{ id, name, phone, address, notes, active:true, createdAt } }
+        return saved
       } finally {
         if (db.isTransaction) {
           try { db.exec('ROLLBACK') } catch (error) { db.close(); throw error }
@@ -84,5 +114,5 @@ export function createCustomerRepository(db: DatabaseSync) {
       return { ok:false, code:'FAILED' }
     }
   }
-  return Object.freeze({ saveCustomer, ...createCustomerReads(db) })
+  return Object.freeze({ saveCustomer, ...reads })
 }

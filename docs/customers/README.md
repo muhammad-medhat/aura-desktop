@@ -1,9 +1,40 @@
-# Aura POS 6.6.3 | Customer reads and checkout lookup
+# Aura POS 6.6.4 | Customer profile updates
 
-Apply over 6.6.2. This step retains schema 16 and registration in create mode.
-It implements listCustomers, getCustomer and lookupCustomers. Customer edits,
-status changes and financial methods remain design contracts. No IPC or UI
-registration is included.
+Apply over 6.6.3. Schema 16 is unchanged. The main-process repository supports
+registration, editing, listing, details and limited checkout lookup. Status
+changes and financial methods remain design contracts. No IPC or UI changes.
+
+## Editing a customer
+
+Call getCustomer(id) when opening the edit form. Retain the complete original
+response data as expected and edit a separate copy of the four profile fields.
+Pass a trusted write context from the main process. Its actorId identifies the
+employee and reauthorize must check the same live session and customers.manage.
+
+```ts
+const loaded = repo.getCustomer(id)
+if (!loaded.ok) return loaded
+const expected = loaded.data
+const { name, phone, address, notes } = expected
+return repo.saveCustomer({
+  mode: 'edit',
+  expected,
+  values: { name, phone, address: newAddress, notes }
+}, context)
+```
+
+The repository validates the input, acquires BEGIN IMMEDIATE, rechecks the
+actor, compares the original snapshot and verifies the stored row before
+commit. Only name, phone, address and notes are updated. Pass null to clear
+an optional field. The current customer can retain their own normalized phone.
+Another owner, including an archived customer, produces DUPLICATE_PHONE.
+
+On STALE_RECORD reload the profile, show the competing changes and let the
+operator review the edit. Never automatically resubmit an old draft against a
+new snapshot. Schema 16 has no monotonic revision, so a change followed by an
+exact reversal cannot be distinguished from no change. INACTIVE blocks edits
+to archived customers. BUSY leaves caller transactions intact. Historical
+sales retain customer_name and customer_id even after a profile edit.
 
 ## Main-process usage
 
@@ -11,7 +42,7 @@ Create the read service with createCustomerReadService(db, permissions) from
 src/main/services/customerReadService.ts. Use the application's live permission
 service on the same database. Use this boundary for all caller-facing reads.
 The repository accepts trusted main-process calls and does not authenticate
-callers itself. Registration still requires the trusted write context from 6.6.2.
+callers itself. Registration and editing require the trusted write context from 6.6.2.
 
 - listCustomers({ search: 'محمد', active: true, limit: 25, offset: 0 })
   requires customers.manage. Omit active for both active and inactive records.
@@ -177,5 +208,5 @@ From the project root with Node 24 and installed dependencies run
     node --test tests/aura-customer-repository.test.mjs tests/aura-customer-reads.test.mjs
     node scripts/verify-inventory.cjs
 
-Tests use temporary SQLite databases. Next implement profile updates and
-concurrency protection. Design reference examples remain independent of runtime code.
+Tests use temporary SQLite databases. Next implement activation and
+deactivation checks. Design reference examples remain independent of runtime code.
