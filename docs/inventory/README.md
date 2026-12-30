@@ -1,12 +1,38 @@
-# Aura POS 6.5.1 | Inventory repository design
+# Aura POS 6.5.8 | Inventory verification
 
-This folder contains the proposed TypeScript contract and executable design checks.
-It adds no application code. Run the checks from the project root with Node 24 and installed project dependencies.
+Apply this incremental update over 6.5.7. Run from the project root with Node 24
+and the project dependencies installed. The integration tests create temporary
+SQLite databases with WAL enabled and remove them after the run.
 
-    node --test docs/inventory/ledger-design.test.mjs
-    npx --no-install tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --types node docs/inventory/repository.contract.ts
+Run the inventory integration tests alone.
 
-The checks use temporary databases. They verify the existing schema and selected SQL patterns. The reconciliation helper in the test is a demonstration and assumes validated inputs.
+    node --test tests/aura-inventory-integration.test.mjs
+
+Run the ledger design tests, inventory contract check, schema verification,
+production build, type checks and all project regression tests.
+
+    node scripts/verify-inventory.cjs
+
+The runner reuses verify-catalog.cjs, which discovers all tests in tests/.
+Its catalog completion message precedes the final 6.5.8 success message.
+The design tests run separately. Do not add the focused integration count
+to the full regression count.
+
+## Integration coverage
+
+- Two workers sign in as different employees and wait at a shared gate before
+  competing to open, receive, damage or reconcile the same variant.
+- A separate connection verifies that a failed insert rolls back the ledger
+  and releases the write lock. Integrity checks compare movement totals with
+  the balance view and check SQLite integrity and foreign keys.
+- One test revokes a manager role after authorization. Two tests simulate
+  disabled edition features under the write lock in Standard and Pro.
+- SQL fixtures link sale and purchase lines to movements. The tests compare
+  those records after corrections, archival and reopening the database.
+  They also check cursor pagination while new movements are posted.
+
+These checks cover the main-process service and SQLite repository. They do
+not exercise renderer or IPC behavior.
 
 ## Boundaries
 
@@ -149,12 +175,3 @@ Neither case writes a row. Discard pending forms after database replacement.
    If rollback fails, quarantine the connection. Do not automatically replay
    a receipt or damage after uncertain commit. Inspect history first. Schema
    15 lacks a durable request key for exactly-once retries.
-
-## Implementation checkpoints
-
-1. Implement balance and history reads with pagination, filters and null tokens.
-2. Add the transaction wrapper, opening, manual receiving and damage.
-3. Add physical count reconciliation and stale-count tests with two writers.
-4. Integrate the service and role checks. Exercise locks, user changes and
-   disabled features. Test invoice coexistence, rollback, overflow, fractional
-   units and archived history. Run the full regression suite before IPC work.
