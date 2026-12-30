@@ -12,7 +12,7 @@ The checks use temporary databases. They verify the existing schema and selected
 
 As of 6.5.6, createInventoryRepository(db) in src/main/database/inventoryRepository.ts supports balance reads, history, direct opening, manual receiving, damage deductions and physical counts.
 Use synchronous node:sqlite on the supplied connection. Keep src/shared/inventory.ts
-as the asynchronous bridge contract. The service will own permissions, session
+as the asynchronous bridge contract. The service owns permission checks, session
 identity and error translation. IPC will verify sender and request shape.
 Never expose a raw movement insert, SQL fragment or transaction handle.
 
@@ -21,6 +21,30 @@ append-only ledger per variant. No stored running totals, changes to shipped
 migrations or separate opening balance column. Keep catalog creation and its
 opening entries in the existing product transaction. Invoices and returns own
 their signed movements and line linkage in one transaction.
+
+## Inventory service (6.5.7)
+
+Create the main-process service with createInventoryService(db, permissions).
+Use the same connection and live PermissionService as the authenticated session.
+Only the six InventoryBridge methods are available. The internal getBalance
+helper stays private. No renderer or IPC registration is added by this step.
+
+| Methods | Permissions |
+| --- | --- |
+| getHistory | inventory.view |
+| listBalances | inventory.view and inventory.lowStock |
+| recordOpening, receiveStock, recordDamage, reconcileCount | inventory.view, inventory.lowStock and inventory.adjust |
+
+These permissions check the edition and role for each call. Balances expose
+thresholds, including in write responses. The service rejects extra arguments
+and proxies. Repository validation checks allowed fields, quantities, reasons,
+and count tokens. No request may supply an employee ID. The service checks
+the same session object before returning reads and inside each write lock.
+For STALE_STOCK refresh the balance and recount before submitting again.
+
+Run the service tests with Node 24 from the project root.
+
+    node --test tests/aura-inventory-service.test.mjs
 
 ## Reads
 
