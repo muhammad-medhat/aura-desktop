@@ -135,3 +135,113 @@ test('reads preserve caller transaction and hide SQLite failures', t => {
   db.close()
   assert.deepEqual(repo.listBalances(),{ok:false,code:'FAILED'})
 })
+
+function postHistory(db) {
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
+    SELECT 2,id,'staff','Employee','fixture' FROM roles WHERE code='manager'`)
+  const insert = db.prepare(`INSERT INTO stock_movements
+    (variant_id,user_id,movement_type,quantity_change_scaled,notes,created_at)
+    VALUES(3,2,?,?,?,'2030-01-01 09:00:00')`)
+  for (const [type, delta, note] of [
+    ['purchase',500,null], ['sale',-250,null], ['customer_return',100,null],
+    ['supplier_return',-200,null], ['damage',-50,'تالف'], ['adjustment',-25,'Count'],
+    ['adjustment',10,'Manual receipt']
+  ]) insert.run(type,delta,note)
+}
+
+test('all seven movement types preserve direction, fractional scale and employee IDs', t => {
+  const {db,repo} = setup(t)
+  postHistory(db)
+  const page = ok(repo.getHistory({variantId:3}))
+  assert.equal(page.more,false)
+  assert.deepEqual(page.items.map(m=>[m.movementType,m.quantityChangeScaled]),[
+    ['adjustment',10],['adjustment',-25],['damage',-50],['supplier_return',-200],
+    ['customer_return',100],['sale',-250],['purchase',500],['opening',1250]
+  ])
+  assert.deepEqual(page.items[2],{
+    id:9,variantId:3,userId:2,movementType:'damage',quantityChangeScaled:-50,
+    notes:'تالف',createdAt:'2030-01-01 09:00:00'
+  })
+  assert.equal(page.items.at(-1).userId,1)
+  assert.equal(page.items.at(-1).notes,null)
+  const balance = ok(repo.getBalance(3))
+  assert.equal(page.items[0].id,balance.latestMovementId)
+  assert.equal(page.items.reduce((n,m)=>n+m.quantityChangeScaled,0),balance.quantityScaled)
+  for (const movementType of new Set(page.items.map(m=>m.movementType))) {
+    assert.deepEqual(ok(repo.getHistory({variantId:3,movementType})).items,
+      page.items.filter(m=>m.movementType===movementType))
+  }
+})
+
+test('exclusive cursor remains stable after insert and ignores other variants', t => {
+  const {db,repo} = setup(t)
+  postHistory(db)
+  const query = {variantId:3,limit:3}
+  const first = ok(repo.getHistory(query))
+  assert.equal(first.more,true)
+  db.exec("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes) VALUES(3,1,'adjustment',1,'Later')")
+  const second = ok(repo.getHistory({...query,beforeId:first.items.at(-1).id}))
+  const third = ok(repo.getHistory({...query,beforeId:second.items.at(-1).id}))
+  assert.equal(second.more,true)
+  assert.equal(third.more,false)
+  assert.deepEqual([...first.items,...second.items,...third.items].map(m=>m.id),[11,10,9,8,7,6,5,2])
+  assert.equal(ok(repo.getHistory(query)).items[0].id,12)
+})
+
+test('type filtering precedes cursor pagination, exactly full final page has no more', t => {
+  const {db,repo} = setup(t)
+  postHistory(db)
+  const q = {variantId:3,movementType:'adjustment',limit:1}
+  const first = ok(repo.getHistory(q))
+  assert.equal(first.more,true)
+  const last = ok(repo.getHistory({...q,beforeId:first.items[0].id}))
+  assert.equal(last.more,false)
+  assert.deepEqual(last.items.map(m=>m.id),[10])
+  assert.deepEqual(ok(repo.getHistory({...q,beforeId:10})),{items:[],more:false})
+})
+
+test('empty, unmatched, missing and archived histories are distinct', t => {
+  const {db,repo} = setup(t)
+  assert.deepEqual(repo.getHistory({variantId:999}),{ok:false,code:'NOT_FOUND'})
+  for (const q of [{variantId:2},{variantId:1,movementType:'damage'},{variantId:1,beforeId:1}]) {
+    assert.deepEqual(ok(repo.getHistory(q)),{items:[],more:false})
+  }
+  const before = ok(repo.getHistory({variantId:4}))
+  db.exec("UPDATE products SET is_active=0; UPDATE product_variants SET is_active=0; UPDATE users SET is_active=0,display_name='Changed'")
+  assert.deepEqual(ok(repo.getHistory({variantId:4})),before)
+  assert.equal(before.items.length,2)
+})
+
+test('default page size 25 and maximum 100', t => {
+  const {db,repo} = setup(t)
+  const insert = db.prepare("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes) VALUES(2,1,'adjustment',1,'Receipt')")
+  for (let i=0;i<101;i++) insert.run()
+  assert.equal(ok(repo.getHistory({variantId:2})).items.length,25)
+  const page = ok(repo.getHistory({variantId:2,limit:100}))
+  assert.equal(page.items.length,100)
+  assert.equal(page.more,true)
+  assert.equal(ok(repo.getHistory({variantId:2,beforeId:page.items.at(-1).id})).items.length,1)
+})
+
+test('history rejects malformed filters without executing accessors', t => {
+  const {repo} = setup(t)
+  let touched = false
+  for (const f of [undefined,null,[],{},Object.create({variantId:1}),{variantId:1,userId:2},
+    {variantId:1,offset:2},{get variantId(){ touched=true; return 1 }},
+    ...[0,-1,1.5,null,'1',2**53].flatMap(n=>[{variantId:n},{variantId:1,beforeId:n},{variantId:1,limit:n}]),
+    {variantId:1,limit:101},...['unknown','constructor','__proto__',null,"sale' OR 1=1 --"].map(movementType=>({variantId:1,movementType}))]) {
+    assert.deepEqual(repo.getHistory(f),{ok:false,code:'INVALID_INPUT'})
+  }
+  assert.equal(touched,false)
+})
+
+test('history preserves caller transactions, handles rollback and hides internal errors', t => {
+  const {db,repo} = setup(t)
+  db.exec("BEGIN; INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled) VALUES(2,1,'opening',5)")
+  assert.equal(ok(repo.getHistory({variantId:2})).items.length,1)
+  assert.equal(db.isTransaction,true)
+  db.exec('ROLLBACK')
+  assert.equal(ok(repo.getHistory({variantId:2})).items.length,0)
+  db.close()
+  assert.deepEqual(repo.getHistory({variantId:2}),{ok:false,code:'FAILED'})
+})

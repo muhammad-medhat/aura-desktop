@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import type { Page } from '../../shared/catalog'
-import type { BalanceFilter, InventoryResult, StockBalance } from '../../shared/inventory'
+import type { BalanceFilter, HistoryFilter, InventoryResult, MovementType, StockBalance, StockMovement } from '../../shared/inventory'
 import { isUnitPrecision } from '../../shared/unitQuantity.ts'
 
 const keys = new Set(['categoryId', 'active', 'stock', 'search', 'limit', 'offset'])
@@ -9,14 +9,43 @@ function validInteger(value: unknown, minimum = 0): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
 }
 
-function validFilter(filter: BalanceFilter): boolean {
+const historyKeys = new Set(['variantId', 'movementType', 'beforeId', 'limit'])
+const movementTypes = {
+  opening: true, purchase: true, customer_return: true, sale: true,
+  supplier_return: true, damage: true, adjustment: true
+} satisfies Record<MovementType, boolean>
+
+function isMovementType(value: unknown): value is MovementType {
+  return typeof value === 'string' && Object.hasOwn(movementTypes, value)
+}
+
+function decodeMovement(row: Record<string, SQLOutputValue>): StockMovement {
+  const { id, variant_id, user_id, movement_type, quantity_change_scaled, notes, created_at } = row
+  if (!validInteger(id, 1) || !validInteger(variant_id, 1) || !validInteger(user_id, 1) ||
+      !isMovementType(movement_type) || typeof quantity_change_scaled !== 'number' ||
+      !Number.isSafeInteger(quantity_change_scaled) || quantity_change_scaled === 0 ||
+      (notes !== null && typeof notes !== 'string') || typeof created_at !== 'string') {
+    throw new Error('Invalid stock movement')
+  }
+  return {
+    id, variantId: variant_id, userId: user_id, movementType: movement_type,
+    quantityChangeScaled: quantity_change_scaled, notes, createdAt: created_at
+  }
+}
+
+function plainFields(filter: unknown, allowed: ReadonlySet<string>): boolean {
   if (!filter || typeof filter !== 'object' || Array.isArray(filter)) return false
   const proto = Object.getPrototypeOf(filter)
   if (proto !== null && proto !== Object.prototype) return false
   for (const key of Reflect.ownKeys(filter)) {
     const d = Object.getOwnPropertyDescriptor(filter, key)
-    if (typeof key !== 'string' || !keys.has(key) || !d?.enumerable || !('value' in d)) return false
+    if (typeof key !== 'string' || !allowed.has(key) || !d?.enumerable || !('value' in d)) return false
   }
+  return true
+}
+
+function validFilter(filter: BalanceFilter): boolean {
+  if (!plainFields(filter, keys)) return false
   const { categoryId, active, stock, search = '', limit = 25, offset = 0 } = filter
   return (categoryId === undefined || categoryId === null || validInteger(categoryId, 1)) &&
     (active === undefined || typeof active === 'boolean') &&
@@ -118,5 +147,43 @@ export function createInventoryRepository(db: DatabaseSync) {
     })
   }
 
-  return Object.freeze({ listBalances, getBalance })
+  // The LEFT JOIN distinguishes a missing variant from an empty history
+  // in a single snapshot. Archived variants retain their complete ledger.
+  function getHistory(filter: HistoryFilter): InventoryResult<Page<StockMovement>> {
+    return read<Page<StockMovement>>(() => {
+      if (!plainFields(filter, historyKeys) || !Object.hasOwn(filter, 'variantId')) {
+        return { ok: false, code: 'INVALID_INPUT' }
+      }
+      const { variantId, movementType, beforeId, limit = 25 } = filter
+      if (!validInteger(variantId, 1) || !validInteger(limit, 1) || limit > 100 ||
+          (beforeId !== undefined && !validInteger(beforeId, 1)) ||
+          (movementType !== undefined && !isMovementType(movementType))) {
+        return { ok: false, code: 'INVALID_INPUT' }
+      }
+
+      const conditions = ['m.variant_id = v.id']
+      const args: (number | string)[] = []
+      if (beforeId !== undefined) {
+        conditions.push('m.id < ?')
+        args.push(beforeId)
+      }
+      if (movementType !== undefined) {
+        conditions.push('m.movement_type = ?')
+        args.push(movementType)
+      }
+      // Ledger IDs reflect posting order even when timestamps tie.
+      const rows = db.prepare(`
+        SELECT m.id, m.variant_id, m.user_id, m.movement_type,
+               m.quantity_change_scaled, m.notes, m.created_at
+        FROM product_variants v
+        LEFT JOIN stock_movements m ON ${conditions.join(' AND ')}
+        WHERE v.id = ?
+        ORDER BY m.id DESC LIMIT ?`).all(...args, variantId, limit + 1)
+      if (!rows.length) return { ok: false, code: 'NOT_FOUND' }
+      const items = rows[0].id === null ? [] : rows.slice(0, limit).map(decodeMovement)
+      return { ok: true, data: { items, more: rows.length > limit } }
+    })
+  }
+
+  return Object.freeze({ listBalances, getBalance, getHistory })
 }
