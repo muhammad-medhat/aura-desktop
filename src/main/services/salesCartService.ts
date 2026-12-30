@@ -6,7 +6,7 @@ import { createSalesCartRepository } from '../database/salesCartRepository.ts'
 
 export function createSalesCartService(db: DatabaseSync, permissions: PermissionService) {
   const repo = createSalesCartRepository(db)
-  function guard<T>(args: unknown[], max: number, cart: SaleCart | undefined, run: () => SaleResult<T>): SaleResult<T> {
+  function guard<T>(args: unknown[], max: number, cart: SaleCart | undefined, run: (allowDiscount: boolean) => SaleResult<T>): SaleResult<T> {
     try {
       const actor = permissions.requirePermission('sales.create')
       if (!actor || !Number.isSafeInteger(actor.id) || actor.id < 1 ||
@@ -18,9 +18,12 @@ export function createSalesCartService(db: DatabaseSync, permissions: Permission
       if (customer != null && permissions.requirePermission('customers.lookup') !== actor) {
         return {ok:false,code:'FORBIDDEN'}
       }
-      const result = run()
+      const allowed = !!cart && (actor.role === 'admin' || actor.role === 'manager') &&
+        permissions.requirePermission('sales.discount') === actor
+      const result = run(allowed)
       if (permissions.requirePermission('sales.create') !== actor ||
           permissions.requirePermission('products.lookup') !== actor ||
+          (allowed && permissions.requirePermission('sales.discount') !== actor) ||
           (customer != null && permissions.requirePermission('customers.lookup') !== actor)) {
         return {ok:false,code:'FORBIDDEN'}
       }
@@ -34,10 +37,13 @@ export function createSalesCartService(db: DatabaseSync, permissions: Permission
       return guard(args,1,undefined,()=>repo.resolveProduct(...args))
     },
     addItem(...args: [SaleCart, CartSource, string?]) {
-      return guard(args,3,args[0],()=>repo.addItem(...args))
+      return guard(args,3,args[0],allowed=>repo.addItem(args[0],args[1],args[2],allowed))
     },
     validateCart(...args: [SaleCart]) {
-      return guard(args,1,args[0],()=>repo.validateCart(...args))
+      return guard(args,1,args[0],allowed=>repo.validateCart(args[0],allowed))
+    },
+    quoteSale(...args: [SaleCart]) {
+      return guard(args,1,args[0],allowed=>repo.quoteSale(args[0],allowed))
     }
   })
 }

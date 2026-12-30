@@ -94,7 +94,7 @@ test('strict structure rejects duplicates, forged fields, sparse arrays and acce
     fail(s.validateCart({...cart,lines:[{...line,quantityScaled}]}),'INVALID_QUANTITY')
   }
   fail(s.addItem(empty,sku,'1',true),'INVALID_INPUT')
-  fail(s.validateCart({...cart,discountMinor:1}),'INVALID_DISCOUNT')
+  fail(s.validateCart({...cart,discountMinor:1}),'FORBIDDEN')
 })
 
 test('every line is rechecked after price, stock or customer changes',t=>{
@@ -159,4 +159,106 @@ test('live login and lock, session replacement and transaction ownership',async 
     await auth.lock()
     fail(s.addItem(empty,sku),'FORBIDDEN')
   } finally {auth.dispose()}
+})
+
+function discounted(s,discountMinor=30) {
+  const lines=[{...line,discountMinor:10},{...line,variantId:2,expectedPriceMinor:150,discountMinor:30}]
+  return s.quoteSale({...empty,lines,discountMinor})
+}
+
+for(const edition of ['standard','pro']) test(edition+' quotes enforce discount rights across all cart operations',t=>{
+  const {s,state}=fixture(t,edition)
+  assert.equal(ok(s.quoteSale(cart)).totalMinor,100)
+  for(const request of [{...cart,discountMinor:1},{...cart,lines:[{...line,discountMinor:1}]}]){
+    fail(s.quoteSale(request),'FORBIDDEN')
+    fail(s.validateCart(request),'FORBIDDEN')
+    fail(s.addItem(request,scan),'FORBIDDEN')
+    for(const role of ['admin','manager']){
+      state.user.role=role
+      assert.equal(ok(s.quoteSale(request)).totalMinor,99)
+      assert.equal(ok(s.addItem(request,scan)).cart.lines[0].quantityScaled,2)
+    }
+    state.user.role='cashier'
+  }
+  fail(s.quoteSale(cart,true),'INVALID_INPUT')
+  fail(s.quoteSale({...cart,allowDiscount:true}),'INVALID_INPUT')
+})
+
+test('round once on merged fractional quantity and use the exact stored price',t=>{
+  const {s,db}=fixture(t)
+  db.exec('UPDATE product_variants SET price_minor=101 WHERE id=3')
+  const first=ok(s.addItem(empty,source(3),'٠٫٥')).cart
+  const quote=ok(s.quoteSale(first))
+  assert.deepEqual(quote,{customerId:null,grossMinor:51,discountMinor:0,totalMinor:51,lines:[
+    {variantId:3,sku:'CORD',itemName:'Cord',unitCode:'m',quantityScaled:500,
+      unitPriceMinor:101,grossMinor:51,discountMinor:0,totalMinor:51}
+  ]})
+  const merged=ok(s.addItem(first,source(3),'0.500')).cart
+  assert.equal(ok(s.quoteSale(merged)).totalMinor,101)
+  for(const [q,total] of [[499,50],[500,51],[501,51],[1250,126]]) {
+    assert.equal(ok(s.quoteSale({...first,lines:[{...first.lines[0],quantityScaled:q}]})).totalMinor,total)
+  }
+  db.exec('UPDATE product_variants SET price_minor=105 WHERE id=3')
+  fail(s.quoteSale(first),'PRICE_CHANGED')
+})
+
+test('fixed line discount is applied once and invoice shares use the remaining amounts',t=>{
+  const {s,state,db}=fixture(t)
+  state.user.role='manager'
+  const q=ok(discounted(s))
+  assert.deepEqual([q.grossMinor,q.discountMinor,q.totalMinor],[250,70,180])
+  assert.deepEqual(q.lines.map(l=>[l.itemName,l.discountMinor,l.totalMinor]),[
+    ['خاتم / Silver',23,77],['خاتم / Gold',47,103]])
+  const repeated=ok(s.addItem({...cart,lines:[{...line,discountMinor:10}]},scan))
+  assert.equal(ok(s.quoteSale(repeated.cart)).totalMinor,190)
+  assert.equal(db.prepare('SELECT count(*) n FROM sales').get().n,0)
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,3)
+})
+
+test('every discount conserves minor units, including ties, zero weights and full discounts',t=>{
+  const {s,state}=fixture(t)
+  state.user.role='admin'
+  const lines=[line,{...line,variantId:2,expectedPriceMinor:150,discountMinor:50},
+    {...line,variantId:3,expectedPriceMinor:200,quantityScaled:500,discountMinor:100}]
+  for(let d=0;d<=200;d++){
+    const input={...empty,lines,discountMinor:d}
+    const quote=ok(s.quoteSale(input))
+    assert.deepEqual(quote.lines,ok(s.quoteSale({...input,lines:[...lines].reverse()})).lines.reverse())
+    assert.equal(quote.totalMinor,200-d)
+    assert.equal(quote.lines.reduce((sum,l)=>sum+l.totalMinor,0),200-d)
+    assert.equal(quote.lines[0].discountMinor,Math.ceil(d/2))
+    assert.equal(quote.lines[2].totalMinor,0)
+  }
+  assert.equal(ok(s.quoteSale({...cart,lines:[{...line,discountMinor:100}]})).totalMinor,0)
+  fail(discounted(s,211),'INVALID_DISCOUNT')
+})
+
+test('reject invalid discounts, unsafe totals and values that would overflow SQLite return math',t=>{
+  const {db,s,state}=fixture(t)
+  state.user.role='admin'
+  for(const d of [-1,0.1,NaN,Infinity,'5',null,2**53,101]) {
+    fail(s.quoteSale({...cart,discountMinor:d}),'INVALID_DISCOUNT')
+    fail(s.quoteSale({...cart,lines:[{...line,discountMinor:d}]}),'INVALID_DISCOUNT')
+  }
+  const max=Number.MAX_SAFE_INTEGER
+  db.prepare('UPDATE product_variants SET price_minor=? WHERE id=1').run(max)
+  const huge={...line,expectedPriceMinor:max}
+  assert.equal(ok(s.quoteSale({...cart,lines:[huge],discountMinor:max-1})).totalMinor,1)
+  fail(s.quoteSale({...cart,lines:[huge,{...line,variantId:2,expectedPriceMinor:150}]}),'AMOUNT_OVERFLOW')
+  db.exec(`UPDATE product_variants SET price_minor=100 WHERE id=3;
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(3,1,'adjustment',10000000000,'fixture')`)
+  fail(s.quoteSale({...cart,lines:[{...line,variantId:3,quantityScaled:10000000000}]}),'AMOUNT_OVERFLOW')
+})
+
+test('discount permission revoked before returning a quote suppresses the result',t=>{
+  const {db}=fixture(t)
+  const user={id:1,role:'manager'}
+  let checks=0
+  const service=createSalesCartService(db,{requirePermission(key){
+    if(key==='sales.discount' && ++checks===2) throw Error('revoked')
+    return user
+  }})
+  fail(discounted(service),'FORBIDDEN')
+  assert.equal(checks,2)
 })

@@ -1,3 +1,4 @@
+import { priceResolvedCart } from './salesPricing.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { CheckoutItem } from '../../shared/catalog'
@@ -27,8 +28,7 @@ function copyCart(input: SaleCart, allowEmpty: boolean): SaleCart {
   exact(input,['lines','customerId','discountMinor'])
   const { lines, customerId, discountMinor } = input
   check(customerId === null || positive(customerId))
-  // Discounts require the pricing and authorization step. Never silently discard one.
-  check(discountMinor === 0,'INVALID_DISCOUNT')
+  check(Number.isSafeInteger(discountMinor) && discountMinor >= 0,'INVALID_DISCOUNT')
   check(!isProxy(lines) && Array.isArray(lines) && Object.getPrototypeOf(lines) === Array.prototype &&
     lines.length <= 100 && (allowEmpty || lines.length > 0) && Reflect.ownKeys(lines).length === lines.length + 1)
   const seen = new Set<number>()
@@ -43,7 +43,7 @@ function copyCart(input: SaleCart, allowEmpty: boolean): SaleCart {
     seen.add(line.variantId)
     check(positive(line.quantityScaled),'INVALID_QUANTITY')
     check(Number.isSafeInteger(line.expectedPriceMinor) && line.expectedPriceMinor >= 0)
-    check(line.discountMinor === 0,'INVALID_DISCOUNT')
+    check(Number.isSafeInteger(line.discountMinor) && line.discountMinor >= 0,'INVALID_DISCOUNT')
     result.push({...line})
   }
   return { customerId, discountMinor, lines:result }
@@ -122,8 +122,10 @@ export function createSalesCartRepository(db: DatabaseSync) {
     })
   }
 
-  function prepare(input: SaleCart, addition?: {source: CartSource; quantity?: string}): ResolvedCart {
+  function prepare(input: SaleCart, allowDiscount: boolean, addition?: {source: CartSource; quantity?: string}) {
     const cart = copyCart(input,!!addition)
+    check(allowDiscount === true || (cart.discountMinor === 0 &&
+      cart.lines.every(line => line.discountMinor === 0)),'FORBIDDEN')
     if (cart.customerId !== null) {
       check(db.prepare('SELECT 1 FROM customers WHERE id=? AND is_active=1').get(cart.customerId),'NOT_FOUND')
     }
@@ -152,13 +154,17 @@ export function createSalesCartRepository(db: DatabaseSync) {
       check(lines[i].quantityScaled <= stock,'INSUFFICIENT_STOCK')
       return item
     })
-    return {cart:{...cart,lines},items}
+    const resolved: ResolvedCart = {cart:{...cart,lines},items}
+    const quote = priceResolvedCart(resolved)
+    if (!quote.ok) throw new CartError(quote.code)
+    return { resolved, quote:quote.data }
   }
 
   return Object.freeze({
     resolveProduct: (source: CartSource) => snapshot(()=>load([resolveId(source)])[0].item),
-    addItem: (cart: SaleCart, source: CartSource, quantity?: string) =>
-      snapshot(()=>prepare(cart,{source,quantity})),
-    validateCart: (cart: SaleCart) => snapshot(()=>prepare(cart))
+    addItem: (cart: SaleCart, source: CartSource, quantity?: string, allowDiscount = false) =>
+      snapshot(()=>prepare(cart,allowDiscount,{source,quantity}).resolved),
+    validateCart: (cart: SaleCart, allowDiscount = false) => snapshot(()=>prepare(cart,allowDiscount).resolved),
+    quoteSale: (cart: SaleCart, allowDiscount = false) => snapshot(()=>prepare(cart,allowDiscount).quote)
   })
 }

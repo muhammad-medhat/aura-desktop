@@ -26,6 +26,7 @@ export const permissionNames = Object.freeze([
   'inventory.adjust',
   'inventory.lowStock',
   'sales.create',
+  'sales.discount',
   'sales.return',
   'sales.credit',
   'invoices.own',

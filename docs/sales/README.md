@@ -1,8 +1,40 @@
-# Aura POS 6.7.2 | Checkout cart preparation
+# Aura POS 6.7.3 | Checkout pricing and discounts
 
-Apply over 6.7.1. Schema 17 is unchanged. Use the synchronous main-process
+Apply over 6.7.2. Schema 17 is unchanged. Use the synchronous main-process
 service for caller-facing reads. The repository alone does not authorize
 employees. No IPC, renderer, hardware driver or invoice posting is included.
+
+## Quote a cart
+
+Call quoteSale on the main-process sales cart service. Pass the original
+SaleCart with unit prices as expected values. The repository rebuilds the
+cart from a consistent SQLite snapshot and computes the sale quote from
+stored prices. A quote creates no invoice and reserves no stock.
+
+```ts
+const result = service.quoteSale(cart)
+if (!result.ok) return result
+const { lines, grossMinor, discountMinor, totalMinor } = result.data
+```
+
+The input discountMinor on each line is a fixed discount on the merged line,
+regardless of quantity. The cart discountMinor is an additional fixed amount.
+Use minor currency units throughout. For EGP with two decimal places, 125
+means EGP 1.25. Percentage inputs are outside this contract.
+
+The returned line discountMinor includes its share of the invoice discount.
+The returned header discountMinor is the sum of all combined discounts.
+Keep the input cart separate. Feeding allocated amounts back as input would
+apply the invoice discount twice. Only the public quote contains receipt
+labels and prices. No cost figures or stock counts are returned.
+
+| Result | Handling |
+| --- | --- |
+| INVALID_DISCOUNT | Use nonnegative safe integers within line gross and post-line subtotal |
+| FORBIDDEN | Verify the session and sales.discount permission |
+| PRICE_CHANGED | Refresh prices and confirm a new quote |
+| AMOUNT_OVERFLOW | Reduce quantities or check the configured price |
+| INSUFFICIENT_STOCK | Reduce the requested quantity or refresh availability |
 
 ## Using the service
 
@@ -39,8 +71,8 @@ if (first.ok) {
   decimalPlaces. Remove a line instead of submitting a zero quantity.
 - Repeated additions merge by variant ID. A submitted cart containing
   duplicate IDs fails with DUPLICATE_VARIANT. Refresh stale prices on
-  PRICE_CHANGED and ask the operator to confirm. Nonzero discounts return
-  INVALID_DISCOUNT until the next pricing step.
+  PRICE_CHANGED and ask the operator to confirm. All three cart operations
+  enforce the same discount and overflow checks.
 - All item reads require sales.create and products.lookup. A selected
   customer also requires customers.lookup. Permissions and the live session
   are checked before and after the snapshot. Neither costs nor exact stock
@@ -103,10 +135,10 @@ numerators outside signed SQLite integer range, including the future return
 calculation in migration 006. A 0.500 m line at 101 minor units per metre
 rounds to 51. Do not use binary floating point for monetary calculations.
 
-Proposed policy for this step allows admin and manager discounts in both
-editions. Cashiers can sell at the listed price. The existing permission
-service has no discount-specific key. Enforce this policy explicitly in main
-before enabling discounts. Use fixed amounts only. A line discount cannot
+The sales.discount permission allows admins and managers to apply discounts
+in Standard and Pro. Cashiers can quote at the listed price. The service
+checks permission before calculation and again before releasing the result.
+Use fixed amounts only. A line discount cannot
 exceed gross. Apply the invoice discount to the remaining line amounts.
 Allocate integer floors proportionally, then assign residual minor units by
 descending remainder with ascending variant ID as the tie breaker. For zero
@@ -192,4 +224,4 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next implement cart pricing, fractional rounding and discount allocation.
+Next implement stock protection for checkout posting.
