@@ -1,3 +1,6 @@
+import { createCustomerReadService } from '../src/main/services/customerReadService.ts'
+import { createPermissionService } from '../src/main/services/permissionService.ts'
+import { createPolicy } from '../src/main/editionPolicy.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
@@ -434,4 +437,159 @@ test('schema 16 upgrade preserves existing archived invoice assignments and enfo
   assert.throws(()=>db.exec("INSERT INTO sales(invoice_no,user_id,customer_id,customer_name) VALUES('new',1,1,'Archived')"),/unavailable/)
   assert.deepEqual(db.prepare('SELECT * FROM sales').all(),before)
   assert.equal(rows(db)[0].is_active,0)
+})
+
+test('financial reads distinguish unknown customers, empty history and zero debt',t=>{
+  const {repo,customer:{id}}=statusFixture(t)
+  assert.deepEqual(repo.getCustomerBalance(id),{ok:true,data:{customerId:id,owedMinor:0,refundDueMinor:0,balanceMinor:0}})
+  assert.deepEqual(repo.getCustomerInvoices({customerId:id}),{ok:true,data:{items:[],more:false}})
+  assert.equal(repo.getCustomerBalance(999).code,'NOT_FOUND')
+  assert.equal(repo.getCustomerInvoices({customerId:999}).code,'NOT_FOUND')
+})
+
+test('split receipts, returns and partial refunds remain distinct even at zero net balance',t=>{
+  const {repo,customer,sale,pay,returned,history}=statusFixture(t)
+  const customerId=customer.id
+  const a=sale('A'), b=sale('B')
+  pay(a,'receipt',20)
+  pay(a,'receipt',10)
+  pay(b,'receipt',40)
+  pay(b,'receipt',60)
+  returned(b)
+  const totals=(owedMinor,refundDueMinor,balanceMinor)=>assert.deepEqual(repo.getCustomerBalance(customerId).data,
+    {customerId,owedMinor,refundDueMinor,balanceMinor})
+  totals(70,100,-30)
+  pay(b,'refund',30)
+  totals(70,70,0)
+  const before=history()
+  const page=repo.getCustomerInvoices({customerId}).data
+  assert.equal(page.more,false)
+  const [refund,debt]=page.items
+  assert.deepEqual(refund,{id:b,invoiceNo:'B',customerId,customerName:customer.name,createdAt:before[0][1].created_at,
+    soldMinor:100,returnedMinor:100,receivedMinor:100,refundedMinor:30,netMinor:0,paidMinor:70,balanceMinor:-70})
+  assert.equal(debt.balanceMinor,70)
+  assert.equal(debt.paidMinor,30)
+  assert.deepEqual(history(),before)
+  pay(b,'refund',70)
+  totals(70,0,70)
+  pay(a,'receipt',70)
+  totals(0,0,0)
+})
+
+test('archived accounts retain original invoice names and historical refund obligations',t=>{
+  const {repo,customer,sale,pay,returned,change}=statusFixture(t)
+  const id=sale('ARCH')
+  pay(id)
+  const updated=repo.saveCustomer(edit(customer,{name:'Changed'}),admin).data
+  assert.equal(change(updated,false).ok,true)
+  returned(id)
+  assert.equal(repo.getCustomerBalance(customer.id).data.refundDueMinor,100)
+  const item=repo.getCustomerInvoices({customerId:customer.id}).data.items[0]
+  assert.equal(item.customerName,customer.name)
+  assert.equal(item.balanceMinor,-100)
+})
+
+test('history isolates customers and walk-ins with stable exclusive cursors across inserts',t=>{
+  const {repo,customer,sale,db}=statusFixture(t)
+  const customerId=customer.id
+  const other=repo.saveCustomer(input(null),admin).data
+  const first=sale('A')
+  const foreign=db.prepare("INSERT INTO sales(invoice_no,customer_id,customer_name,user_id) VALUES('X',?,?,1)")
+    .run(other.id,other.name).lastInsertRowid
+  db.exec("INSERT INTO sales(invoice_no,user_id) VALUES('walk-in',1)")
+  const next=sale('B')
+  const page=repo.getCustomerInvoices({customerId,limit:1}).data
+  assert.equal(page.more,true)
+  assert.equal(page.items[0].id,next)
+  sale('C')
+  for(const beforeId of [next,foreign]) {
+    const rest=repo.getCustomerInvoices({customerId,beforeId,limit:1}).data
+    assert.deepEqual(rest.items.map(row=>row.id),[first])
+    assert.equal(rest.more,false)
+  }
+  assert.deepEqual(repo.getCustomerInvoices({customerId,beforeId:first}).data,{items:[],more:false})
+  assert.equal(repo.getCustomerBalance(other.id).data.balanceMinor,0)
+  assert.equal(repo.getCustomerBalance(customerId).data.balanceMinor,300)
+})
+
+test('pagination defaults, maximum and malformed financial filters',t=>{
+  const {repo,customer,db}=statusFixture(t)
+  const customerId=customer.id
+  const insert=db.prepare('INSERT INTO sales(invoice_no,customer_id,customer_name,user_id) VALUES(?,?,?,1)')
+  for(let i=0;i<101;i++) insert.run('P'+i,customerId,customer.name)
+  assert.equal(repo.getCustomerInvoices({customerId}).data.items.length,25)
+  const page=repo.getCustomerInvoices({customerId,limit:100}).data
+  assert.equal(page.items.length,100)
+  assert.equal(page.more,true)
+  let read=false
+  for(const invalid of [null,{},[],{customerId,limit:0},{customerId,limit:101},{customerId,beforeId:null},
+    {customerId,beforeId:-1},{customerId,offset:0},{customerId,actorId:1},{get customerId(){read=true}}]) {
+    assert.equal(repo.getCustomerInvoices(invalid).code,'INVALID_INPUT')
+  }
+  assert.equal(read,false)
+  for(const id of [null,0,-1,1.5,2**53,'1']) {
+    assert.equal(repo.getCustomerBalance(id).code,'INVALID_INPUT')
+    assert.equal(repo.getCustomerInvoices({customerId:id}).code,'INVALID_INPUT')
+  }
+})
+
+test('inconsistent views and unsafe financial values fail closed without leaking SQL',t=>{
+  const {db,repo,customer,sale}=statusFixture(t)
+  sale('A')
+  const customerId=customer.id
+  db.exec('BEGIN')
+  assert.equal(repo.getCustomerBalance(customerId).data.balanceMinor,100)
+  assert.equal(db.isTransaction,true)
+  db.exec('ROLLBACK')
+  for(const amount of ['99','9007199254740992']) {
+    db.exec(`CREATE TEMP VIEW sale_balances AS SELECT id sale_id,customer_id,
+      ${amount} net_minor,0 paid_minor,${amount} balance_minor FROM sales`)
+    assert.deepEqual(repo.getCustomerBalance(customerId),{ok:false,code:'FAILED'})
+    assert.deepEqual(repo.getCustomerInvoices({customerId}),{ok:false,code:'FAILED'})
+    db.exec('DROP VIEW temp.sale_balances')
+  }
+})
+
+for(const edition of ['standard','pro']) test(edition+' financial access requires live management and invoice permissions',t=>{
+  const {db,customer,sale}=statusFixture(t)
+  sale('A')
+  const policy=createPolicy(edition==='standard',edition)
+  const features={...policy.info.features}
+  let state={status:'authenticated',user:{role:'cashier',id:2},mustChangePassword:false}
+  const permissions=createPermissionService({getStateForAuthorization:()=>state},{...policy,info:{...policy.info,features}})
+  const service=createCustomerReadService(db,permissions)
+  function deny(){
+    assert.deepEqual(service.getCustomerBalance(customer.id),{ok:false,code:'FORBIDDEN'})
+    assert.deepEqual(service.getCustomerInvoices({customerId:customer.id}),{ok:false,code:'FORBIDDEN'})
+  }
+  deny()
+  for(const role of ['admin','manager']) {
+    state={...state,user:{role,id:1}}
+    assert.equal(service.getCustomerBalance(customer.id).data.owedMinor,100)
+    assert.equal(service.getCustomerInvoices({customerId:customer.id}).data.items.length,1)
+  }
+  for(const feature of ['customers','invoices']) {
+    features[feature]=false
+    deny()
+    features[feature]=true
+  }
+  state={status:'locked'}
+  deny()
+})
+
+test('multiple discounted lines and split payments are aggregated independently',t=>{
+  const {db,repo,customer,sale,pay}=statusFixture(t)
+  const id=sale('Discount')
+  const movement=db.prepare(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+    VALUES(1,1,'sale',-2)`).run().lastInsertRowid
+  db.prepare(`INSERT INTO sale_items(sale_id,variant_id,movement_id,sku,item_name,unit_code,
+    quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor,discount_minor)
+    VALUES(?,1,?,'R','Ring','pcs',2,100,50,200,25)`).run(id,movement)
+  pay(id,'receipt',100)
+  pay(id,'receipt',75)
+  const before=repo.getCustomerInvoices({customerId:customer.id}).data.items[0]
+  assert.equal(before.soldMinor,275)
+  assert.equal(before.receivedMinor,175)
+  assert.equal(before.balanceMinor,100)
+  assert.equal(repo.getCustomerBalance(customer.id).data.owedMinor,100)
 })

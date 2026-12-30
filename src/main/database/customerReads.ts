@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { Page } from '../../shared/catalog'
 import type {
-  Customer, CustomerFilter, CustomerLookup, CustomerMatch, CustomerResult
+  Customer, CustomerBalance, CustomerHistoryFilter, CustomerInvoice, CustomerFilter, CustomerLookup, CustomerMatch, CustomerResult
 } from '../../shared/customers'
 
 type Row = Record<string, SQLOutputValue>
@@ -68,6 +68,46 @@ function read<T>(work: () => CustomerResult<T>): CustomerResult<T> {
   }
 }
 
+function integer(value: unknown, min = 0): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) {
+    throw Error('Invalid financial value')
+  }
+  return value
+}
+
+function positiveId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function invoice(row: Row, customerId: number): CustomerInvoice {
+  const { invoiceNo, customerName, createdAt } = row
+  const id = integer(row.id,1)
+  const soldMinor = integer(row.soldMinor)
+  const returnedMinor = integer(row.returnedMinor)
+  const receivedMinor = integer(row.receivedMinor)
+  const refundedMinor = integer(row.refundedMinor)
+  const netMinor = integer(row.netMinor)
+  const paidMinor = integer(row.paidMinor)
+  const balanceMinor = integer(row.balanceMinor,Number.MIN_SAFE_INTEGER)
+  if (row.customerId !== customerId || typeof invoiceNo !== 'string' || !invoiceNo.trim() ||
+      typeof customerName !== 'string' || !customerName.trim() || typeof createdAt !== 'string' ||
+      soldMinor - returnedMinor !== netMinor || receivedMinor - refundedMinor !== paidMinor ||
+      netMinor - paidMinor !== balanceMinor) throw Error('Inconsistent invoice')
+  return { id, invoiceNo, customerId, customerName, createdAt, soldMinor, returnedMinor,
+    receivedMinor, refundedMinor, netMinor, paidMinor, balanceMinor }
+}
+
+function historyFilter(input: CustomerHistoryFilter): boolean {
+  if (!input || typeof input !== 'object' || isProxy(input) || Array.isArray(input)) return false
+  const proto = Object.getPrototypeOf(input)
+  if (proto !== Object.prototype && proto !== null) return false
+  return Object.hasOwn(input,'customerId') && Reflect.ownKeys(input).every(key => {
+    const d = Object.getOwnPropertyDescriptor(input,key)
+    return typeof key === 'string' && ['customerId','beforeId','limit'].includes(key) &&
+      d?.enumerable && 'value' in d
+  })
+}
+
 export function createCustomerReads(db: DatabaseSync) {
   function page<T>(input: CustomerFilter, limited: boolean, decode: (row: Row) => T): CustomerResult<Page<T>> {
     return read<Page<T>>(() => {
@@ -118,8 +158,77 @@ export function createCustomerReads(db: DatabaseSync) {
       return row ? { ok:true, data:detail(row) } : { ok:false, code:'NOT_FOUND' }
     })
   }
+  // Keep positive debt and pending refunds separate, including on archived accounts.
+  function getCustomerBalance(customerId: number): CustomerResult<CustomerBalance> {
+    return read<CustomerBalance>(() => {
+      if (!positiveId(customerId)) return { ok:false, code:'INVALID_INPUT' }
+      const row = db.prepare(`
+        SELECT cb.balance_minor AS balanceMinor,
+          coalesce(sum(max(b.balance_minor,0)),0) AS owedMinor,
+          coalesce(sum(max(-b.balance_minor,0)),0) AS refundDueMinor,
+          count(s.id) AS invoices, count(b.balance_minor) AS balances,
+          min(b.net_minor) AS minNet, min(b.paid_minor) AS minPaid,
+          max(b.net_minor) AS maxNet, max(b.paid_minor) AS maxPaid
+        FROM customers c
+        LEFT JOIN customer_balances cb ON cb.customer_id=c.id
+        LEFT JOIN sales s ON s.customer_id=c.id
+        LEFT JOIN sale_balances b ON b.sale_id=s.id AND b.customer_id=c.id
+        WHERE c.id=? GROUP BY c.id,cb.balance_minor`).get(customerId)
+      if (!row) return { ok:false, code:'NOT_FOUND' }
+      const owedMinor = integer(row.owedMinor)
+      const refundDueMinor = integer(row.refundDueMinor)
+      const balanceMinor = integer(row.balanceMinor,Number.MIN_SAFE_INTEGER)
+      if (row.invoices !== row.balances || owedMinor - refundDueMinor !== balanceMinor) {
+        return { ok:false, code:'FAILED' }
+      }
+      if (row.invoices) {
+        for (const value of [row.minNet,row.minPaid,row.maxNet,row.maxPaid]) integer(value)
+      }
+      return { ok:true, data:{ customerId, owedMinor, refundDueMinor, balanceMinor } }
+    })
+  }
+
+  function getCustomerInvoices(input: CustomerHistoryFilter): CustomerResult<Page<CustomerInvoice>> {
+    return read<Page<CustomerInvoice>>(() => {
+      if (!historyFilter(input)) return { ok:false, code:'INVALID_INPUT' }
+      const { customerId, beforeId, limit = 25 } = input
+      if (!positiveId(customerId) || !positiveId(limit) || limit > 100 ||
+          (beforeId !== undefined && !positiveId(beforeId))) return { ok:false, code:'INVALID_INPUT' }
+      // Restrict the page first. Separate aggregates prevent split payments
+      // from multiplying line amounts. One statement gives a consistent snapshot.
+      const rows = db.prepare(`
+        WITH page AS MATERIALIZED (
+          SELECT id,invoice_no,customer_id,customer_name,created_at FROM sales
+          WHERE customer_id=? AND (? IS NULL OR id < ?)
+          ORDER BY id DESC LIMIT ?
+        ), lines AS (
+          SELECT i.sale_id,
+            sum(CASE WHEN i.original_item_id IS NULL THEN i.total_minor ELSE 0 END) AS sold,
+            sum(CASE WHEN i.original_item_id IS NOT NULL THEN i.total_minor ELSE 0 END) AS returned
+          FROM page p JOIN sale_items i ON i.sale_id=p.id GROUP BY i.sale_id
+        ), funds AS (
+          SELECT f.sale_id,
+            sum(CASE WHEN f.direction='receipt' THEN f.amount_minor ELSE 0 END) AS received,
+            sum(CASE WHEN f.direction='refund' THEN f.amount_minor ELSE 0 END) AS refunded
+          FROM page p JOIN payments f ON f.sale_id=p.id GROUP BY f.sale_id
+        )
+        SELECT p.id,p.invoice_no AS invoiceNo,p.customer_id AS customerId,
+          p.customer_name AS customerName,p.created_at AS createdAt,
+          coalesce(l.sold,0) AS soldMinor,coalesce(l.returned,0) AS returnedMinor,
+          coalesce(f.received,0) AS receivedMinor,coalesce(f.refunded,0) AS refundedMinor,
+          b.net_minor AS netMinor,b.paid_minor AS paidMinor,b.balance_minor AS balanceMinor
+        FROM customers c LEFT JOIN page p ON p.customer_id=c.id
+        LEFT JOIN lines l ON l.sale_id=p.id LEFT JOIN funds f ON f.sale_id=p.id
+        LEFT JOIN sale_balances b ON b.sale_id=p.id AND b.customer_id=c.id
+        WHERE c.id=? ORDER BY p.id DESC`).all(customerId,beforeId ?? null,beforeId ?? null,limit+1,customerId)
+      if (!rows.length) return { ok:false, code:'NOT_FOUND' }
+      const items = rows[0].id === null ? [] : rows.slice(0,limit).map(row => invoice(row,customerId))
+      return { ok:true, data:{ items, more:rows.length > limit } }
+    })
+  }
+
   return {
-    getCustomer,
+    getCustomer, getCustomerBalance, getCustomerInvoices,
     listCustomers: (filter: CustomerFilter = {}) => page(filter,false,detail),
     lookupCustomers: (input: CustomerLookup) => page(input,true,match)
   }

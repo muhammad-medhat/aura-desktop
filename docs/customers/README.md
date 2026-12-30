@@ -1,8 +1,75 @@
-# Aura POS 6.6.4 | Customer profile updates
+# Aura POS 6.6.6 | Customer balances and invoice history
 
-Apply over 6.6.3. Schema 16 is unchanged. The main-process repository supports
-registration, editing, listing, details and limited checkout lookup. Status
-changes and financial methods remain design contracts. No IPC or UI changes.
+Apply over 6.6.5. Schema 17 is unchanged. The repository and main-process
+read service now expose financial summaries. No IPC or UI changes are included.
+
+## Reading customer finances
+
+Use createCustomerReadService(db, permissions) with the live permission
+service. Both calls require customers.manage and invoices.all before and after
+the read. Standard and Pro management can inspect existing obligations.
+The checkout projection never includes financial fields.
+
+- getCustomerBalance(customerId) returns owedMinor, refundDueMinor and
+  balanceMinor in integer minor units. The first two are nonnegative.
+  A positive net means the customer owes money. A negative net means the
+  business owes a refund. Zero net does not guarantee every invoice is settled.
+- getCustomerInvoices({ customerId, limit: 25 }) returns newest IDs first.
+  When more is true, pass the last item ID as beforeId on the next request.
+  Limits range from 1 to 100. The cursor is exclusive and applies only to
+  the specified customer. New sales do not shift older pages.
+- A missing customer returns NOT_FOUND. Existing customers without invoices
+  have zero totals and empty history. Inactive customers retain both reads.
+  Each call uses one SQLite statement. A later call can see new settlements.
+
+| Invoice field | Meaning in minor units |
+| --- | --- |
+| soldMinor | Original lines after discounts |
+| returnedMinor | Returned line amounts after allocated discounts |
+| receivedMinor | All receipts across payment methods |
+| refundedMinor | Refund payments already made |
+| netMinor | soldMinor minus returnedMinor |
+| paidMinor | receivedMinor minus refundedMinor |
+| balanceMinor | netMinor minus paidMinor |
+
+The invoice number, name and date are historical snapshots. Payment and
+return totals reflect the current ledger. The SQL aggregates payment and
+line rows separately. Each returned invoice is checked against sale_balances.
+Customer totals are checked against customer_balances. Invalid amounts,
+unsafe integer conversions and inconsistent totals fail with FAILED.
+Refresh the source data or investigate database integrity before retrying.
+These reads do not post payments, issue refunds or modify customer records.
+
+## Changing customer status
+
+Use an original complete customer snapshot from getCustomer. Supply the trusted
+main-process context with actorId and reauthorize for the current management
+session. Always check the result before updating a form.
+
+```ts
+const original = repo.getCustomer(id)
+if (!original.ok) return original
+return repo.setCustomerActive({ expected: original.data, active: false }, context)
+```
+
+For reactivation pass the latest archived snapshot and active true. Matching
+requests for the current status return success without an update. Stale
+profiles return STALE_RECORD. Refresh and review before retrying. A busy
+writer returns BUSY. No transaction owned by the caller is committed.
+
+- Every invoice must be settled before deactivation. Positive debt or a
+  pending refund returns UNSETTLED_INVOICES even when the net is zero.
+  The repository checks after BEGIN IMMEDIATE. SQLite independently checks
+  transitions from active to inactive.
+- Archived customers remain in management searches. Their IDs and phone
+  reservations are retained. Reactivation rechecks phone format and uniqueness.
+  Existing historical obligations can be settled even while inactive.
+- Checkout search excludes inactive customers. Migration 017 also rejects
+  new sales linked to an inactive or missing ID, including stale selections.
+  Walk-in sales with null customer fields remain valid. Returns, payments
+  and refunds on existing invoices are unaffected.
+- The future checkout service must still resolve the active name and ID from
+  the database within its posting transaction and enforce checkout permissions.
 
 ## Editing a customer
 
@@ -208,5 +275,4 @@ From the project root with Node 24 and installed dependencies run
     node --test tests/aura-customer-repository.test.mjs tests/aura-customer-reads.test.mjs
     node scripts/verify-inventory.cjs
 
-Tests use temporary SQLite databases. Next implement activation and
-deactivation checks. Design reference examples remain independent of runtime code.
+Tests use temporary SQLite databases. Next complete the customer management service. Design reference examples remain independent of runtime code.

@@ -42,6 +42,10 @@ export interface CustomerInvoice {
   customerId: number
   customerName: string // immutable invoice snapshot
   createdAt: string
+  soldMinor: number // after discounts, before returns
+  returnedMinor: number
+  receivedMinor: number
+  refundedMinor: number
   netMinor: number
   paidMinor: number
   balanceMinor: number
