@@ -1,11 +1,34 @@
-# Aura POS 6.6.6 | Customer balances and invoice history
+# Aura POS 6.6.7 | Customer management service
 
-Apply over 6.6.5. Schema 17 is unchanged. The repository and main-process
-read service now expose financial summaries. No IPC or UI changes are included.
+Apply over 6.6.6. This update adds the synchronous main-process service for
+all seven CustomerBridge operations. Schema 17 is unchanged. No renderer,
+preload or IPC handlers are added here.
+
+## Service setup and registration
+
+Use the live permission service for the current authenticated session and the
+same database connection as authentication. Keep the service in main.
+
+```ts
+import { createCustomerService } from './services/customerService.ts'
+
+const customers = createCustomerService(db, permissions)
+const result = customers.saveCustomer({
+  mode: 'create',
+  values: { name: 'منى', phone: '٠١٢٣٤٥٦٧٨٩٠', address: null, notes: null }
+})
+```
+
+The caller supplies only the command. The service derives actorId from the
+session and rechecks customers.manage using the same user object under the
+SQLite write lock. Even a new session for the same ID cannot finish a pending
+write. The existing read service applies role and feature checks before and
+after reads. The repository enforces field, phone, snapshot and invoice rules.
+A future IPC adapter must validate its sender and expose only named commands.
 
 ## Reading customer finances
 
-Use createCustomerReadService(db, permissions) with the live permission
+Use createCustomerService(db, permissions) with the live permission
 service. Both calls require customers.manage and invoices.all before and after
 the read. Standard and Pro management can inspect existing obligations.
 The checkout projection never includes financial fields.
@@ -42,14 +65,12 @@ These reads do not post payments, issue refunds or modify customer records.
 
 ## Changing customer status
 
-Use an original complete customer snapshot from getCustomer. Supply the trusted
-main-process context with actorId and reauthorize for the current management
-session. Always check the result before updating a form.
+Use an original complete customer snapshot from getCustomer. Always check the result before updating a form.
 
 ```ts
-const original = repo.getCustomer(id)
+const original = customers.getCustomer(id)
 if (!original.ok) return original
-return repo.setCustomerActive({ expected: original.data, active: false }, context)
+return customers.setCustomerActive({ expected: original.data, active: false })
 ```
 
 For reactivation pass the latest archived snapshot and active true. Matching
@@ -75,19 +96,18 @@ writer returns BUSY. No transaction owned by the caller is committed.
 
 Call getCustomer(id) when opening the edit form. Retain the complete original
 response data as expected and edit a separate copy of the four profile fields.
-Pass a trusted write context from the main process. Its actorId identifies the
-employee and reauthorize must check the same live session and customers.manage.
+Pass the original snapshot unchanged. The service supplies employee identity.
 
 ```ts
-const loaded = repo.getCustomer(id)
+const loaded = customers.getCustomer(id)
 if (!loaded.ok) return loaded
 const expected = loaded.data
 const { name, phone, address, notes } = expected
-return repo.saveCustomer({
+return customers.saveCustomer({
   mode: 'edit',
   expected,
   values: { name, phone, address: newAddress, notes }
-}, context)
+})
 ```
 
 The repository validates the input, acquires BEGIN IMMEDIATE, rechecks the
@@ -98,18 +118,15 @@ Another owner, including an archived customer, produces DUPLICATE_PHONE.
 
 On STALE_RECORD reload the profile, show the competing changes and let the
 operator review the edit. Never automatically resubmit an old draft against a
-new snapshot. Schema 16 has no monotonic revision, so a change followed by an
+new snapshot. Schema 17 has no monotonic revision, so a change followed by an
 exact reversal cannot be distinguished from no change. INACTIVE blocks edits
 to archived customers. BUSY leaves caller transactions intact. Historical
 sales retain customer_name and customer_id even after a profile edit.
 
 ## Main-process usage
 
-Create the read service with createCustomerReadService(db, permissions) from
-src/main/services/customerReadService.ts. Use the application's live permission
-service on the same database. Use this boundary for all caller-facing reads.
-The repository accepts trusted main-process calls and does not authenticate
-callers itself. Registration and editing require the trusted write context from 6.6.2.
+Use the customer service for caller-facing operations. Do not expose the
+repository or accept caller-supplied authorization callbacks.
 
 - listCustomers({ search: 'محمد', active: true, limit: 25, offset: 0 })
   requires customers.manage. Omit active for both active and inactive records.
@@ -273,6 +290,7 @@ From the project root with Node 24 and installed dependencies run
     npm run typecheck
 
     node --test tests/aura-customer-repository.test.mjs tests/aura-customer-reads.test.mjs
+    node --test tests/aura-customer-service.test.mjs
     node scripts/verify-inventory.cjs
 
-Tests use temporary SQLite databases. Next complete the customer management service. Design reference examples remain independent of runtime code.
+Tests use temporary SQLite databases. Next run customer integration and concurrency tests. Design reference examples remain independent of runtime code.
