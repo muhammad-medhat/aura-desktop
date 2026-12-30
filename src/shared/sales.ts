@@ -63,3 +63,9 @@ export interface ResolvedCart {
   cart: SaleCart
   items: readonly import('./catalog').CheckoutItem[] // in cart line order
 }
+
+// Live snapshot only. Never include internal stock levels or thresholds.
+export interface CheckoutStock {
+  sufficient: boolean
+  lines: readonly { variantId: number; sufficient: boolean }[]
+}

@@ -1,8 +1,35 @@
-# Aura POS 6.7.3 | Checkout pricing and discounts
+# Aura POS 6.7.4 | Checkout stock protection
 
-Apply over 6.7.2. Schema 17 is unchanged. Use the synchronous main-process
-service for caller-facing reads. The repository alone does not authorize
-employees. No IPC, renderer, hardware driver or invoice posting is included.
+Apply the six files over 6.7.3 at the project root. Schema 17 is unchanged.
+
+## Refresh stock
+
+Call `salesCartService.checkStock(cart)` on demand, including after edits
+and before payment. Each call reads a fresh, consistent SQLite snapshot.
+The response includes an overall sufficient flag and one variantId and
+sufficient flag per line. No inventory counts or costs leave the repository.
+Quantities use the configured unit scale. For a three-decimal meter,
+1.250 m is 1250 units and 1251 is one unit too many when 1250 remain.
+Refreshes neither reserve stock nor subscribe to future changes.
+
+## Commit stock with an invoice
+
+Only trusted main-process code may call
+`withCheckoutStock(db, permissions, cart, expectedTotalMinor, writeInvoice)`.
+The guard owns BEGIN IMMEDIATE, revalidates the cart and session, checks the
+total, then conditionally inserts one negative sale movement per variant.
+The synchronous writer must use the same connection, use the supplied
+movementIds in quote order and return a successful result with a new saleId
+or a failure. Never open or end a transaction in the writer, deduct again,
+perform external side effects or accept a callback from IPC. The guard
+checks invoice links, totals, remaining stock and authorization before commit.
+A failed write rolls back the whole sale. On BUSY refresh after the other
+writer finishes. On INSUFFICIENT_STOCK revise the cart. A successful quote
+never guarantees later availability.
+
+The tests supply a cash writer. Production invoice numbering, payments,
+postSale and renderer wiring remain later steps. The posting design below
+describes the full target workflow.
 
 ## Quote a cart
 
@@ -195,9 +222,9 @@ necessary. customer_balances already derives debt from posted invoices.
    NOCASE comparison. Cap attempts at 1,000 and fail on exhaustion or overflow.
    Keep the sequence across prefix changes. Advance it inside the same
    transaction. The unique invoice constraint remains authoritative.
-4. Insert the sales header with employee and customer snapshots. For each
-   line insert one negative sale movement and link its returned ID to exactly
-   one sale_items row. Store authoritative unit cost internally. Never update
+4. The stock guard creates one sale movement per line. Inside its writer,
+   insert the sales header with employee and customer snapshots and link
+   each movement ID to exactly one sale_items row. Store authoritative unit cost internally. Never update
    the inventory view directly. Migrations 005, 006, 013 and 017 enforce stock,
    movement linkage, snapshots and active customer restrictions.
 5. Insert applied receipts. Compare sale_balances net, paid and outstanding
@@ -224,4 +251,4 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next implement stock protection for checkout posting.
+Next implement invoice numbering and creation.

@@ -42,6 +42,9 @@ export function createSalesCartService(db: DatabaseSync, permissions: Permission
     validateCart(...args: [SaleCart]) {
       return guard(args,1,args[0],allowed=>repo.validateCart(args[0],allowed))
     },
+    checkStock(...args: [SaleCart]) {
+      return guard(args,1,args[0],allowed=>repo.checkStock(args[0],allowed))
+    },
     quoteSale(...args: [SaleCart]) {
       return guard(args,1,args[0],allowed=>repo.quoteSale(args[0],allowed))
     }

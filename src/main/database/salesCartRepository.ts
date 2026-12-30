@@ -2,7 +2,7 @@ import { priceResolvedCart } from './salesPricing.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { CheckoutItem } from '../../shared/catalog'
-import type { CartLine, CartSource, ResolvedCart, SaleCart, SaleError, SaleResult } from '../../shared/sales'
+import type { CartLine, CartSource, CheckoutStock, ResolvedCart, SaleCart, SaleError, SaleResult } from '../../shared/sales'
 import { isUnitPrecision, parseUnitQuantity } from '../../shared/unitQuantity.ts'
 import { createProductRepository } from './productRepository.ts'
 
@@ -52,8 +52,12 @@ function copyCart(input: SaleCart, allowEmpty: boolean): SaleCart {
 // Main only. The service owns authorization before and after this read snapshot.
 export function createSalesCartRepository(db: DatabaseSync) {
   const catalog = createProductRepository(db, () => false)
-  function snapshot<T>(work: () => T): SaleResult<T> {
+  function snapshot<T>(work: () => T, locked = false): SaleResult<T> {
     try {
+      if (locked) {
+        check(db.isTransaction,'FAILED')
+        return {ok:true,data:work()}
+      }
       if (db.isTransaction) return {ok:false,code:'BUSY'}
       db.exec('BEGIN')
       try {
@@ -122,7 +126,7 @@ export function createSalesCartRepository(db: DatabaseSync) {
     })
   }
 
-  function prepare(input: SaleCart, allowDiscount: boolean, addition?: {source: CartSource; quantity?: string}) {
+  function prepare(input: SaleCart, allowDiscount: boolean, reportOnly = false, addition?: {source: CartSource; quantity?: string}) {
     const cart = copyCart(input,!!addition)
     check(allowDiscount === true || (cart.discountMinor === 0 &&
       cart.lines.every(line => line.discountMinor === 0)),'FORBIDDEN')
@@ -149,22 +153,35 @@ export function createSalesCartRepository(db: DatabaseSync) {
         prior.quantityScaled += amount
       } else lines.push({variantId:id,quantityScaled:amount,expectedPriceMinor:item.priceMinor,discountMinor:0})
     }
-    const items = entries.map(({item,stock},i)=>{
+    const availability = entries.map(({item,stock},i)=>({
+      variantId:item.variantId, sufficient:lines[i].quantityScaled <= stock
+    }))
+    const stockCheck: CheckoutStock = {sufficient:availability.every(row=>row.sufficient),lines:availability}
+    const items = entries.map(({item},i)=>{
       check(lines[i].expectedPriceMinor === item.priceMinor,'PRICE_CHANGED')
-      check(lines[i].quantityScaled <= stock,'INSUFFICIENT_STOCK')
+      check(reportOnly || availability[i].sufficient,'INSUFFICIENT_STOCK')
       return item
     })
     const resolved: ResolvedCart = {cart:{...cart,lines},items}
     const quote = priceResolvedCart(resolved)
     if (!quote.ok) throw new CartError(quote.code)
-    return { resolved, quote:quote.data }
+    return { resolved, quote:quote.data, stockCheck, entries }
   }
 
   return Object.freeze({
     resolveProduct: (source: CartSource) => snapshot(()=>load([resolveId(source)])[0].item),
     addItem: (cart: SaleCart, source: CartSource, quantity?: string, allowDiscount = false) =>
-      snapshot(()=>prepare(cart,allowDiscount,{source,quantity}).resolved),
+      snapshot(()=>prepare(cart,allowDiscount,false,{source,quantity}).resolved),
     validateCart: (cart: SaleCart, allowDiscount = false) => snapshot(()=>prepare(cart,allowDiscount).resolved),
+    checkStock: (cart: SaleCart, allowDiscount = false) =>
+      snapshot(()=>prepare(cart,allowDiscount,true).stockCheck),
+    // Internal only. The checkout transaction owns BEGIN IMMEDIATE and rollback.
+    quoteInsideCheckout: (cart: SaleCart, allowDiscount = false) =>
+      snapshot(()=>{
+        const {quote,entries} = prepare(cart,allowDiscount)
+        const remaining = entries.map(({stock},i)=>stock - quote.lines[i].quantityScaled)
+        return {quote,remaining}
+      },true),
     quoteSale: (cart: SaleCart, allowDiscount = false) => snapshot(()=>prepare(cart,allowDiscount).quote)
   })
 }

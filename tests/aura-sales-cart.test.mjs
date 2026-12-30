@@ -36,7 +36,7 @@ function fixture(t,edition='standard'){
   const policy=createPolicy(edition==='standard',edition)
   const features={...policy.info.features}
   const permissions=createPermissionService({getStateForAuthorization:()=>state},{...policy,info:{...policy.info,features}})
-  return {db,state,features,s:createSalesCartService(db,permissions)}
+  return {db,state,features,permissions,s:createSalesCartService(db,permissions)}
 }
 
 test('scanner terminators, leading zeros, exact case and separate SKU namespace',t=>{
@@ -156,7 +156,9 @@ test('live login and lock, session replacement and transaction ownership',async 
     fail(s.validateCart(cart),'BUSY')
     assert.equal(db.isTransaction,true)
     db.exec('ROLLBACK')
+    ok(withCheckoutStock(db,permissions,cart,100,invoice(db)))
     await auth.lock()
+    fail(withCheckoutStock(db,permissions,cart,100,invoice(db)),'FORBIDDEN')
     fail(s.addItem(empty,sku),'FORBIDDEN')
   } finally {auth.dispose()}
 })
@@ -261,4 +263,106 @@ test('discount permission revoked before returning a quote suppresses the result
   }})
   fail(discounted(service),'FORBIDDEN')
   assert.equal(checks,2)
+})
+
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { withCheckoutStock } from '../src/main/database/checkoutStock.ts'
+
+const cordLine={...line,variantId:3,quantityScaled:1250,expectedPriceMinor:200}
+const mixed={...cart,lines:[line,cordLine]}
+function balance(db,id){
+  return db.prepare('SELECT sum(quantity_change_scaled) AS n FROM stock_movements WHERE variant_id=?').get(id).n
+}
+// Test-only invoice writer on the same connection as the stock guard.
+function invoice(db){
+  return ({quote,actorId,movementIds})=>{
+    const saleId=db.prepare("INSERT INTO sales(invoice_no,user_id) VALUES('S1',?)").run(actorId).lastInsertRowid
+    quote.lines.forEach((l,i)=>db.prepare(`INSERT INTO sale_items
+      (sale_id,variant_id,movement_id,sku,item_name,unit_code,quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor,discount_minor)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(saleId,l.variantId,movementIds[i],l.sku,l.itemName,l.unitCode,
+        l.quantityScaled,l.unitPriceMinor,[0,30,60,90][l.variantId],l.grossMinor,l.discountMinor))
+    db.prepare("INSERT INTO payments(sale_id,user_id,direction,method,amount_minor) VALUES(?,?,'receipt','cash',?)")
+      .run(saleId,actorId,quote.totalMinor)
+    return {ok:true,data:{saleId}}
+  }
+}
+
+test('availability refresh returns all short lines without private ledger values',t=>{
+  const {db,s,state}=fixture(t)
+  assert.equal(ok(s.checkStock(mixed)).sufficient,true)
+  db.exec(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(1,1,'damage',-3,'broken'),(3,1,'damage',-1,'torn')`)
+  assert.deepEqual(ok(s.checkStock(mixed)),{sufficient:false,lines:[
+    {variantId:1,sufficient:false},{variantId:3,sufficient:false}]})
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,5)
+  state.status='locked'
+  fail(s.checkStock(mixed),'FORBIDDEN')
+})
+
+test('one scaled unit short blocks the entire sale and stale totals cannot deduct',t=>{
+  const {db,permissions}=fixture(t)
+  const run=(c,total)=>withCheckoutStock(db,permissions,c,total,invoice(db))
+  fail(run({...mixed,lines:[line,{...cordLine,quantityScaled:1251}]},350),'INSUFFICIENT_STOCK')
+  fail(run(mixed,349),'TOTAL_CHANGED')
+  assert.equal(balance(db,1),3)
+  assert.equal(balance(db,3),1250)
+  ok(run(mixed,350))
+  assert.equal(balance(db,1),2)
+  assert.equal(balance(db,3),0)
+})
+
+for(const last of [{...line,quantityScaled:3},cordLine]){
+  test('two connections contest the final stock of variant '+last.variantId,t=>{
+    const {db,permissions}=fixture(t)
+    const dir=mkdtempSync(join(tmpdir(),'aura-stock-'))
+    const path=join(dir,'stock.db')
+    db.prepare('VACUUM INTO ?').run(path)
+    const a=new DatabaseSync(path),b=new DatabaseSync(path)
+    t.after(()=>{a.close();b.close();rmSync(dir,{recursive:true,force:true})})
+    for(const c of [a,b]) c.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON')
+    const order={...cart,lines:[last]}
+    const total=ok(createSalesCartService(b,permissions).quoteSale(order)).totalMinor
+    const compete=()=>withCheckoutStock(b,permissions,order,total,invoice(b))
+    let racing
+    ok(withCheckoutStock(a,permissions,order,total,ctx=>{
+      racing=compete()
+      return invoice(a)(ctx)
+    }))
+    fail(racing,'BUSY')
+    fail(compete(),'INSUFFICIENT_STOCK')
+    assert.equal(balance(b,last.variantId),0)
+    assert.equal(b.prepare("SELECT count(*) n FROM stock_movements WHERE movement_type='sale'").get().n,1)
+  })
+}
+
+test('late invoice failure, missing links and revoked session roll back the entire transaction',t=>{
+  const {db,permissions,state}=fixture(t)
+  const run=writer=>withCheckoutStock(db,permissions,mixed,350,writer)
+  db.exec('BEGIN')
+  fail(run(invoice(db)),'BUSY')
+  assert.equal(db.isTransaction,true)
+  db.exec('ROLLBACK')
+  fail(run(()=>({ok:true,data:{saleId:1}})),'FAILED')
+  fail(run(ctx=>{invoice(db)(ctx);throw new Error('late failure')}),'FAILED')
+  fail(run(ctx=>{const result=invoice(db)(ctx);state.status='locked';return result}),'FORBIDDEN')
+  assert.equal(db.isTransaction,false)
+  for(const table of ['sales','sale_items','payments']){
+    assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0)
+  }
+  assert.equal(balance(db,1),3)
+  assert.equal(balance(db,3),1250)
+})
+
+test('unexpected second deduction during invoice creation fails the final balance check',t=>{
+  const {db,permissions}=fixture(t)
+  const result=withCheckoutStock(db,permissions,cart,100,ctx=>{
+    const posted=invoice(db)(ctx)
+    db.exec("INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes) VALUES(1,1,'damage',-1,'unexpected')")
+    return posted
+  })
+  fail(result,'FAILED')
+  assert.equal(balance(db,1),3)
+  assert.equal(db.prepare('SELECT count(*) n FROM sales').get().n,0)
 })
