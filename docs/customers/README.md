@@ -1,8 +1,55 @@
-# Aura POS 6.6.1 | Customers repository design
+# Aura POS 6.6.3 | Customer reads and checkout lookup
 
-Apply over 6.5.8. This package provides shared TypeScript types, a proposed
-main-process contract and executable examples. No shipped migration, runtime
-repository, IPC handler or screen changes in this step.
+Apply over 6.6.2. This step retains schema 16 and registration in create mode.
+It implements listCustomers, getCustomer and lookupCustomers. Customer edits,
+status changes and financial methods remain design contracts. No IPC or UI
+registration is included.
+
+## Main-process usage
+
+Create the read service with createCustomerReadService(db, permissions) from
+src/main/services/customerReadService.ts. Use the application's live permission
+service on the same database. Use this boundary for all caller-facing reads.
+The repository accepts trusted main-process calls and does not authenticate
+callers itself. Registration still requires the trusted write context from 6.6.2.
+
+- listCustomers({ search: 'محمد', active: true, limit: 25, offset: 0 })
+  requires customers.manage. Omit active for both active and inactive records.
+- getCustomer(12) requires customers.manage and can retrieve an archived profile.
+  Invalid IDs yield INVALID_INPUT and absent IDs yield NOT_FOUND.
+- lookupCustomers({ search: 'Alex' }) requires customers.lookup and sales.create.
+  Only active matches are returned. SQL selects id, name and phoneLast4 only.
+  A missing phone gives null. Checkout never accepts an active override.
+  Use a full phone number or digits within its visible four-digit suffix.
+  Arbitrary fragments of the hidden phone portion are management-only.
+
+The service rechecks permissions and the same authenticated session before
+returning results. Checkout must still verify active status when posting a sale.
+
+## Upgrade from schema 15
+
+Before first launch, close Aura POS, retain a verified backup and check the
+existing database with Node 24. Use the actual Electron userData directory.
+For a typical Windows development installation run in PowerShell from the project root
+
+    node scripts/check-customer-phones.mjs "$env:APPDATA\aura-pos\database\aura-pos.db"
+
+Skip the check for a fresh installation without a database. The CLI opens an
+existing file read-only. Exit 0 means no phone conflicts. Exit 1 reports
+invalidIds and duplicateIds (groups of customer IDs sharing a canonical number).
+Exit 2 means the check could not run. Verify the path and schema. The command
+does not print names or numbers. Review flagged records against the source data
+and correct them on the old version before retrying. Do not delete customer IDs
+or change invoice links. No automated merge or correction tool is included.
+
+On startup the existing upgrade system applies migration 016. It validates
+all non-null phone values including inactive customers in a staging table.
+Any invalid or duplicate number aborts the upgrade and leaves the prior schema
+and data intact. Startup cannot finish until conflicts are resolved. A clean
+upgrade replaces formatted numbers with canonical text and blanks with NULL.
+The original display formatting is retained only in the previous backup.
+The migration runs through the same SQL path during restore. No manual SQL
+or separate migration command is required.
 
 ## Data ownership
 
@@ -28,7 +75,7 @@ field in that case. Do not expose deletion, manual balance changes or a generic
 SQL interface. New public requests must be plain records with exact fields.
 Reject nested accessors, unknown keys, forged actor or edition, and extra arguments.
 
-## Proposed registration and duplicate rules
+## Registration and duplicate rules
 
 - Require a visible trimmed name, 1–150 Unicode code points. Allow Arabic,
   English and mixed names. Optional address and notes are limited to 300 and
@@ -45,30 +92,26 @@ Reject nested accessors, unknown keys, forged actor or edition, and extra argume
   archived customers, excluding only the row being edited. Reject conflicts
   with DUPLICATE_PHONE. Suggest reactivation for archived owners. Permit shared
   names and multiple null phones. A name match alone cannot establish identity.
-- The current phone index is nonunique. Before enforcing uniqueness, scan all
-  legacy rows using the same parser. Report invalid rows and collisions by ID
-  for explicit resolution. Do not discard phones, merge people, or rewrite
-  invoice links. Until resolved, block conflicting registration and phone edits.
-  In a future migration, normalize approved rows under BEGIN IMMEDIATE, verify
-  the scan again and create the following index atomically. Keep migration 006
-  unchanged. Every writer must use the same canonicalization.
-
-      CREATE UNIQUE INDEX uq_customers_phone_present
-      ON customers(phone) WHERE phone IS NOT NULL;
+- Migration 016 adds a partial unique index across active and inactive records.
+  Insert and update triggers reject noncanonical stored values. Application
+  writes normalize before binding and return DUPLICATE_PHONE on conflict.
+  The original migration 006 remains unchanged.
 
 ## Search and pagination
 
-Use nameKey from reference.mjs on both operands. It normalizes NFC, removes
+The runtime nameKey in customerReads.ts normalizes both operands. It normalizes NFC, removes
 tatweel and common Arabic vowel marks, folds case and collapses whitespace.
 Keep distinct Arabic letters distinct. Register the helper per connection.
-Use bound instr(name_key(name), ?) for literal substrings including % and _.
+Use bound instr(aura_customer_name(name), ?) for literal substrings including % and _.
 For phone-like searches normalize digit sets and separators, allowing partial
 digits without applying the registration minimum. Never match an empty phone
 fragment. Cap search at 150 code points. Reject blank checkout searches.
-Management can omit search. Use a stable ORDER BY name_key(name), id before
+Management can omit search. Use a stable ORDER BY aura_customer_name(name), id before
 LIMIT and OFFSET. Default to 25 rows, max 100, nonnegative safe offset.
-Fetch one extra row for more. Substring searches can scan the table. Prefer
-the indexed exact canonical match for a full phone lookup.
+Fetch one extra row for more. Substring searches and normalized sorting can
+scan the table. Offset pages can shift when records change between requests.
+Phone input accepts Arabic-Indic, Persian and ASCII digits, internal spaces
+or hyphens and an international + or 00 prefix. No country is inferred.
 
 ## Transactions and status changes
 
@@ -131,7 +174,8 @@ From the project root with Node 24 and installed dependencies run
     npx --no-install tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --types node docs/customers/repository.contract.ts
     npm run typecheck
 
-Tests use in-memory databases. The proposed index exists only in a test.
-Next implement legacy phone preflight, canonicalization and registration,
-then reads, updates and status changes, financial projections, service guards
-and integration tests including concurrent duplicate submissions.
+    node --test tests/aura-customer-repository.test.mjs tests/aura-customer-reads.test.mjs
+    node scripts/verify-inventory.cjs
+
+Tests use temporary SQLite databases. Next implement profile updates and
+concurrency protection. Design reference examples remain independent of runtime code.

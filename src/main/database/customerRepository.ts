@@ -1,3 +1,4 @@
+import { createCustomerReads } from './customerReads.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Customer, CustomerResult, SaveCustomerInput } from '../../shared/customers'
 import { normalizeCustomerPhone } from './customerPhone.ts'
@@ -83,5 +84,5 @@ export function createCustomerRepository(db: DatabaseSync) {
       return { ok:false, code:'FAILED' }
     }
   }
-  return Object.freeze({ saveCustomer })
+  return Object.freeze({ saveCustomer, ...createCustomerReads(db) })
 }
