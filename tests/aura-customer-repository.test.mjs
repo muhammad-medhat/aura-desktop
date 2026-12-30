@@ -278,3 +278,160 @@ test('renaming a customer preserves the invoice, item, payment, stock and debt a
     assert.deepEqual(reopened.prepare('PRAGMA foreign_key_check').all(),[])
   } finally { reopened.close() }
 })
+
+function statusFixture(t, disk=false) {
+  const {db,file,save} = fixture(t,false,disk)
+  const repo = createCustomerRepository(db)
+  const customer = save(input('01234567890'),admin).data
+  const change = (expected,active,context=admin) => repo.setCustomerActive({expected,active},context)
+  db.exec(`INSERT INTO products(id,name_en) VALUES(1,'Ring');
+    INSERT INTO product_variants(id,product_id,unit_id,sku,cost_minor,price_minor)
+      SELECT 1,1,id,'R',50,100 FROM units WHERE code='pcs';
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+      VALUES(1,1,'opening',10)`)
+  function sale(no, conn=db) {
+    const id=conn.prepare("INSERT INTO sales(invoice_no,customer_id,customer_name,user_id) VALUES(?,?,?,1)")
+      .run(no,customer.id,customer.name).lastInsertRowid
+    const movement=conn.prepare(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+      VALUES(1,1,'sale',-1)`).run().lastInsertRowid
+    conn.prepare(`INSERT INTO sale_items(sale_id,variant_id,movement_id,sku,item_name,unit_code,quantity_scaled,
+      unit_price_minor,unit_cost_minor,gross_minor) VALUES(?,1,?,'R','Ring','pcs',1,100,50,100)`).run(id,movement)
+    return id
+  }
+  function pay(id,direction='receipt',amount=100) {
+    db.prepare("INSERT INTO payments(sale_id,user_id,direction,method,amount_minor) VALUES(?,1,?,'cash',?)")
+      .run(id,direction,amount)
+  }
+  function returned(id) {
+    const move=db.prepare(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+      VALUES(1,1,'customer_return',1)`).run().lastInsertRowid
+    db.prepare(`INSERT INTO sale_items(sale_id,variant_id,movement_id,original_item_id,sku,item_name,unit_code,
+      quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor)
+      SELECT sale_id,variant_id,?,id,sku,item_name,unit_code,quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor
+      FROM sale_items WHERE sale_id=? AND original_item_id IS NULL`).run(move,id)
+  }
+  const history=()=>['sales','sale_items','stock_movements','payments','sale_balances','customer_balances']
+    .map(table=>db.prepare('SELECT * FROM '+table+' ORDER BY 1').all())
+  return {db,file,repo,customer,change,sale,pay,returned,history}
+}
+
+test('archive and reactivate preserve identity, reserve phone and restrict checkout including stale selections',t=>{
+  const {db,repo,customer,change,sale,pay,history}=statusFixture(t)
+  pay(sale('A'))
+  const lookup=()=>repo.lookupCustomers({search:'7890'}).data.items
+  assert.equal(lookup()[0].id,customer.id)
+  const before=history()
+  const archived=change(customer,false).data
+  assert.deepEqual(archived,{...customer,active:false})
+  assert.deepEqual(lookup(),[])
+  assert.deepEqual(repo.getCustomer(customer.id).data,archived)
+  assert.deepEqual(change(archived,false).data,archived)
+  assert.equal(change(customer,true).code,'STALE_RECORD')
+  assert.equal(repo.saveCustomer(input(customer.phone),admin).code,'DUPLICATE_PHONE')
+  assert.throws(()=>sale('stale'),/unavailable for checkout/)
+  assert.deepEqual(change(archived,true).data,customer)
+  assert.deepEqual(change(customer,true).data,customer)
+  assert.deepEqual(history(),before)
+  assert.equal(lookup()[0].id,customer.id)
+  sale('B')
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('partial payments block deactivation until every minor unit is collected',t=>{
+  const {db,customer,change,sale,pay,history}=statusFixture(t)
+  const id=sale('A')
+  pay(id,'receipt',99)
+  const before=history()
+  assert.equal(change(customer,false).code,'UNSETTLED_INVOICES')
+  assert.throws(()=>db.exec('UPDATE customers SET is_active=0'),/Unsettled/)
+  assert.deepEqual(history(),before)
+  pay(id,'receipt',1)
+  assert.equal(change(customer,false).data.active,false)
+})
+
+test('equal debt and pending refund never cancel for archival, refund alone still blocks',t=>{
+  const {db,customer,change,sale,pay,returned}=statusFixture(t)
+  const a=sale('A'), b=sale('B')
+  pay(b)
+  returned(b)
+  assert.equal(db.prepare('SELECT balance_minor AS n FROM customer_balances').get().n,0)
+  assert.equal(change(customer,false).code,'UNSETTLED_INVOICES')
+  pay(a)
+  assert.equal(change(customer,false).code,'UNSETTLED_INVOICES')
+  pay(b,'refund')
+  assert.equal(change(customer,false).data.active,false)
+})
+
+test('archived customers retain historical return and refund access, walk-in sales stay available',t=>{
+  const {db,customer,change,sale,pay,returned,history}=statusFixture(t)
+  const id=sale('A')
+  pay(id)
+  const archived=change(customer,false).data
+  returned(id)
+  pay(id,'refund')
+  db.exec("INSERT INTO sales(invoice_no,user_id) VALUES('walk-in',1)")
+  const before=history()
+  assert.deepEqual(change(archived,true).data,customer)
+  assert.deepEqual(history(),before)
+})
+
+test('status changes reject malformed, unauthorized, missing and stale requests before mutation',t=>{
+  const {db,repo,customer,change}=statusFixture(t)
+  const before=rows(db)
+  for (const invalid of [null,{expected:customer,active:0},{expected:customer,active:false,userId:1},
+    {expected:{...customer,id:0},active:true}]) {
+    assert.equal(repo.setCustomerActive(invalid,admin).code,'INVALID_INPUT')
+  }
+  assert.equal(change({...customer,id:999},false).code,'NOT_FOUND')
+  assert.equal(change({...customer,notes:null},false).code,'STALE_RECORD')
+  assert.equal(change(customer,false,{...admin,actorId:2}).code,'FORBIDDEN')
+  assert.equal(change(customer,false,{...admin,reauthorize:()=>!db.isTransaction}).code,'FORBIDDEN')
+  assert.deepEqual(rows(db),before)
+})
+
+test('competing sale commits before retry and is included in the settlement check',t=>{
+  const {db,file,customer,change,sale}=statusFixture(t,true)
+  const other=new DatabaseSync(file)
+  try {
+    other.exec('BEGIN IMMEDIATE')
+    sale('B',other)
+    assert.equal(change(customer,false).code,'BUSY')
+    assert.equal(db.isTransaction,false)
+    other.exec('COMMIT')
+    assert.equal(change(customer,false).code,'UNSETTLED_INVOICES')
+    assert.equal(rows(db)[0].is_active,1)
+  } finally {other.close()}
+})
+
+test('caller transactions and late failures preserve status in both directions',t=>{
+  const {db,customer,change}=statusFixture(t)
+  db.exec('BEGIN')
+  assert.equal(change(customer,false).code,'BUSY')
+  assert.equal(db.isTransaction,true)
+  db.exec('ROLLBACK')
+  let expected=customer
+  for (const active of [false,true]) {
+    const before=rows(db)
+    db.exec("CREATE TEMP TRIGGER late AFTER UPDATE OF is_active ON customers BEGIN SELECT RAISE(FAIL,'private'); END")
+    assert.deepEqual(change(expected,active),{ok:false,code:'FAILED'})
+    assert.equal(db.isTransaction,false)
+    assert.deepEqual(rows(db),before)
+    db.exec('DROP TRIGGER late')
+    expected=change(expected,active).data
+    assert.equal(expected.active,active)
+  }
+})
+
+test('schema 16 upgrade preserves existing archived invoice assignments and enforces future checkout',t=>{
+  const {db}=fixture(t,true)
+  db.exec(backupMigrations[15].sql)
+  db.exec(`PRAGMA user_version=16;
+    INSERT INTO customers(name,is_active) VALUES('Archived',0);
+    INSERT INTO sales(invoice_no,user_id,customer_id,customer_name) VALUES('old',1,1,'Original')`)
+  const before=db.prepare('SELECT * FROM sales').all()
+  runMigrations(db)
+  assert.ok(db.prepare('PRAGMA user_version').get().user_version>=17)
+  assert.throws(()=>db.exec("INSERT INTO sales(invoice_no,user_id,customer_id,customer_name) VALUES('new',1,1,'Archived')"),/unavailable/)
+  assert.deepEqual(db.prepare('SELECT * FROM sales').all(),before)
+  assert.equal(rows(db)[0].is_active,0)
+})
