@@ -53,3 +53,13 @@ export interface SalesBridge {
   quoteSale(cart: SaleCart): Promise<SaleResult<SaleQuote>>
   postSale(input: PostSaleInput): Promise<SaleResult<PostedSale>>
 }
+
+// Read-only cart preparation, separate from quoting and posting.
+export type CartSource =
+  | { mode: 'barcode'; barcode: string }
+  | { mode: 'sku'; sku: string }
+  | { mode: 'variant'; variantId: number }
+export interface ResolvedCart {
+  cart: SaleCart
+  items: readonly import('./catalog').CheckoutItem[] // in cart line order
+}

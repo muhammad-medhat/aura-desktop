@@ -1,9 +1,54 @@
-# Aura POS 6.7.1 | Sales and checkout repository design
+# Aura POS 6.7.2 | Checkout cart preparation
 
-Apply over 6.6.8. This is a design package for schema 17. It adds shared
-types, a compile-only repository contract, reference arithmetic and executable
-SQLite scenarios. There is no runtime sale writer, scanner driver, UI, IPC
-registration, payment gateway or migration in this step.
+Apply over 6.7.1. Schema 17 is unchanged. Use the synchronous main-process
+service for caller-facing reads. The repository alone does not authorize
+employees. No IPC, renderer, hardware driver or invoice posting is included.
+
+## Using the service
+
+The example assumes the live database and permission service are available
+in the main process. Calls return a SaleResult. Keep the old cart on failure.
+
+```ts
+import { createSalesCartService } from './services/salesCartService.ts'
+import type { SaleCart } from '../shared/sales'
+
+const service = createSalesCartService(db, permissions)
+const empty: SaleCart = { customerId: null, lines: [], discountMinor: 0 }
+const first = service.addItem(empty, { mode: 'barcode', barcode: '00123' })
+if (first.ok) {
+  const checked = service.validateCart(first.data.cart)
+  // Render checked.data.items only when checked.ok is true.
+}
+```
+
+- resolveProduct(source) accepts a barcode string, SKU string or selected
+  variant ID. Examples are { mode: 'sku', sku: 'RG-A' } and
+  { mode: 'variant', variantId: 7 }. Use the existing catalog search to find
+  candidate variants. Missing and inactive items both return NOT_FOUND.
+  Out-of-stock items resolve with available false.
+- addItem(cart, source, quantity?) accepts one completed keyboard scanner
+  input at a time. It strips one trailing CR, LF, CRLF or tab from a barcode.
+  Supply the quantity as text in display units, e.g. '١٫٢٥٠'. Omission means
+  one piece for zero-decimal units. Measured items require explicit input.
+  Resolve the product first if a measured quantity prompt is needed.
+- validateCart(cart) requires 1–100 unique lines. Both cart methods return
+  a new cart and items in matching order. Pass only the returned cart to
+  subsequent operations. Quantities inside cart lines are scaled integers.
+  Editing quantities from text must use parseUnitQuantity with the item's
+  decimalPlaces. Remove a line instead of submitting a zero quantity.
+- Repeated additions merge by variant ID. A submitted cart containing
+  duplicate IDs fails with DUPLICATE_VARIANT. Refresh stale prices on
+  PRICE_CHANGED and ask the operator to confirm. Nonzero discounts return
+  INVALID_DISCOUNT until the next pricing step.
+- All item reads require sales.create and products.lookup. A selected
+  customer also requires customers.lookup. Permissions and the live session
+  are checked before and after the snapshot. Neither costs nor exact stock
+  counts are returned. As with any quantity check, repeated attempts may
+  reveal how many units are available.
+- Reads never reserve or deduct inventory. A competing sale may change
+  availability immediately afterward. Posting must repeat the checks under
+  a writer lock. The following design describes subsequent phases.
 
 ## Boundaries
 
@@ -138,6 +183,7 @@ necessary. customer_balances already derives debt from posted invoices.
 
 From the project root with Node 24 and installed dependencies run
 
+    node --test tests/aura-sales-cart.test.mjs
     node --test docs/sales/checkout-design.test.mjs tests/aura-editions.test.mjs tests/aura-permissions.test.mjs
     npx --no-install tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution bundler --types node docs/sales/repository.contract.ts
     npm run build
@@ -146,4 +192,4 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next implement validated cart quoting and barcode resolution before posting.
+Next implement cart pricing, fractional rounding and discount allocation.
