@@ -1,7 +1,7 @@
 import { createCustomerReads } from './customerReads.ts'
 import { isProxy } from 'node:util/types'
 import type { DatabaseSync } from 'node:sqlite'
-import type { Customer, CustomerResult, SaveCustomerInput } from '../../shared/customers'
+import type { Customer, CustomerResult, SaveCustomerInput, SetCustomerActiveInput } from '../../shared/customers'
 import { normalizeCustomerPhone } from './customerPhone.ts'
 
 export interface CustomerWriteContext {
@@ -43,26 +43,16 @@ function validSnapshot(value: Customer): boolean {
 export function createCustomerRepository(db: DatabaseSync) {
   const reads = createCustomerReads(db)
 
-  function saveCustomer(input: SaveCustomerInput, context: CustomerWriteContext): CustomerResult<Customer> {
+  function write(
+    context: CustomerWriteContext,
+    expected: Customer | null,
+    apply: () => CustomerResult<Customer>
+  ): CustomerResult<Customer> {
     try {
       const actorId = context?.actorId
       if (!Number.isSafeInteger(actorId) || actorId < 1 || typeof context.reauthorize !== 'function') {
         return { ok:false, code:'FORBIDDEN' }
       }
-      if (!(exact(input, ['mode','values']) && input.mode === 'create') &&
-          !(exact(input, ['mode','values','expected']) && input.mode === 'edit' && validSnapshot(input.expected))) {
-        return { ok:false, code:'INVALID_INPUT' }
-      }
-      const expected = input.mode === 'edit' ? { ...input.expected } : null
-      if (!exact(input.values, profileKeys)) {
-        return { ok:false, code:'INVALID_INPUT' }
-      }
-      const name = clean(input.values.name, 150)
-      const address = clean(input.values.address, 300)
-      const notes = clean(input.values.notes, 1000)
-      const phone = normalizeCustomerPhone(input.values.phone)
-      if (!name || address === undefined || notes === undefined) return { ok:false, code:'INVALID_INPUT' }
-      if (phone === undefined) return { ok:false, code:'INVALID_PHONE' }
       if (db.isTransaction) return { ok:false, code:'BUSY' }
       db.exec('BEGIN IMMEDIATE')
       try {
@@ -81,28 +71,10 @@ export function createCustomerRepository(db: DatabaseSync) {
           if (snapshotKeys.some(key => current.data[key] !== expected[key])) {
             return { ok:false, code:'STALE_RECORD' }
           }
-          if (!current.data.active) return { ok:false, code:'INACTIVE' }
         }
-        // Archived customers still own their numbers. Schema 16 also enforces uniqueness.
-        if (phone && db.prepare('SELECT 1 FROM customers WHERE phone=? AND id IS NOT ?')
-          .get(phone, expected?.id ?? null)) return { ok:false, code:'DUPLICATE_PHONE' }
-
-        const row = expected
-          ? db.prepare(`UPDATE customers SET name=?,phone=?,address=?,notes=?
-              WHERE id=? AND is_active=1 RETURNING id`).get(name, phone, address, notes, expected.id)
-          : db.prepare(`INSERT INTO customers(name,phone,address,notes)
-              VALUES(?,?,?,?) RETURNING id`).get(name, phone, address, notes)
-        if (!row || typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id < 1) {
-          return { ok:false, code:'FAILED' }
-        }
-        const saved = reads.getCustomer(row.id)
-        if (!saved.ok || !saved.data.active || saved.data.name !== name || saved.data.phone !== phone ||
-            saved.data.address !== address || saved.data.notes !== notes ||
-            (expected && (saved.data.id !== expected.id || saved.data.createdAt !== expected.createdAt))) {
-          return { ok:false, code:'FAILED' }
-        }
-        db.exec('COMMIT')
-        return saved
+        const result = apply()
+        if (result.ok) db.exec('COMMIT')
+        return result
       } finally {
         if (db.isTransaction) {
           try { db.exec('ROLLBACK') } catch (error) { db.close(); throw error }
@@ -114,5 +86,76 @@ export function createCustomerRepository(db: DatabaseSync) {
       return { ok:false, code:'FAILED' }
     }
   }
-  return Object.freeze({ saveCustomer, ...reads })
+
+  function saveCustomer(input: SaveCustomerInput, context: CustomerWriteContext): CustomerResult<Customer> {
+    if (!(exact(input, ['mode','values']) && input.mode === 'create') &&
+        !(exact(input, ['mode','values','expected']) && input.mode === 'edit' && validSnapshot(input.expected))) {
+      return { ok:false, code:'INVALID_INPUT' }
+    }
+    const expected = input.mode === 'edit' ? { ...input.expected } : null
+    if (!exact(input.values, profileKeys)) {
+      return { ok:false, code:'INVALID_INPUT' }
+    }
+    const name = clean(input.values.name, 150)
+    const address = clean(input.values.address, 300)
+    const notes = clean(input.values.notes, 1000)
+    const phone = normalizeCustomerPhone(input.values.phone)
+    if (!name || address === undefined || notes === undefined) return { ok:false, code:'INVALID_INPUT' }
+    if (phone === undefined) return { ok:false, code:'INVALID_PHONE' }
+    return write(context, expected, () => {
+      if (expected && !expected.active) return { ok:false, code:'INACTIVE' }
+      // Archived customers still own their numbers. Schema 16 also enforces uniqueness.
+      if (phone && db.prepare('SELECT 1 FROM customers WHERE phone=? AND id IS NOT ?')
+        .get(phone, expected?.id ?? null)) return { ok:false, code:'DUPLICATE_PHONE' }
+
+      const row = expected
+        ? db.prepare(`UPDATE customers SET name=?,phone=?,address=?,notes=?
+            WHERE id=? AND is_active=1 RETURNING id`).get(name, phone, address, notes, expected.id)
+        : db.prepare(`INSERT INTO customers(name,phone,address,notes)
+            VALUES(?,?,?,?) RETURNING id`).get(name, phone, address, notes)
+      if (!row || typeof row.id !== 'number' || !Number.isSafeInteger(row.id) || row.id < 1) {
+        return { ok:false, code:'FAILED' }
+      }
+      const saved = reads.getCustomer(row.id)
+      if (!saved.ok || !saved.data.active || saved.data.name !== name || saved.data.phone !== phone ||
+          saved.data.address !== address || saved.data.notes !== notes ||
+          (expected && (saved.data.id !== expected.id || saved.data.createdAt !== expected.createdAt))) {
+        return { ok:false, code:'FAILED' }
+      }
+      return saved
+    })
+  }
+
+  function setCustomerActive(input: SetCustomerActiveInput, context: CustomerWriteContext): CustomerResult<Customer> {
+    if (!exact(input, ['expected','active']) || typeof input.active !== 'boolean' ||
+        !validSnapshot(input.expected)) return { ok:false, code:'INVALID_INPUT' }
+    const expected = { ...input.expected }
+    const { active } = input
+    return write(context, expected, () => {
+      if (expected.active === active) return { ok:true, data:expected }
+      if (active) {
+        const { phone } = expected
+        if (normalizeCustomerPhone(phone) !== phone) return { ok:false, code:'INVALID_PHONE' }
+        if (phone && db.prepare('SELECT 1 FROM customers WHERE phone=? AND id<>?').get(phone, expected.id)) {
+          return { ok:false, code:'DUPLICATE_PHONE' }
+        }
+      } else {
+        // A refund on one invoice must never cancel an unpaid amount on another.
+        const open = db.prepare(`SELECT 1 FROM sale_balances
+          WHERE customer_id=? AND balance_minor<>0 LIMIT 1`).get(expected.id)
+        if (open) return { ok:false, code:'UNSETTLED_INVOICES' }
+      }
+      const result = db.prepare('UPDATE customers SET is_active=? WHERE id=? AND is_active=?')
+        .run(Number(active), expected.id, Number(expected.active))
+      if (result.changes !== 1) return { ok:false, code:'FAILED' }
+      const saved = reads.getCustomer(expected.id)
+      const target = { ...expected, active }
+      if (!saved.ok || snapshotKeys.some(key => saved.data[key] !== target[key])) {
+        return { ok:false, code:'FAILED' }
+      }
+      return saved
+    })
+  }
+
+  return Object.freeze({ saveCustomer, setCustomerActive, ...reads })
 }
