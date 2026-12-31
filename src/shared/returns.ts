@@ -89,3 +89,50 @@ export interface PostedAdjustment {
   refundedMinor:number
   balanceMinor:number
 }
+
+export type HistoryKind = 'return' | 'refund'
+export interface HistoryCursor {
+  createdAt:string
+  kind:HistoryKind
+  id:number
+  maxItemId:number
+  maxPaymentId:number
+  scope:string
+}
+export interface ReturnHistoryFilter {
+  invoice?:InvoiceKey
+  kind?:HistoryKind
+  employeeId?:number
+  from?:string // inclusive UTC date, YYYY-MM-DD
+  to?:string
+  limit?:number
+  cursor?:HistoryCursor
+}
+interface HistoryEntry {
+  id:number
+  createdAt:string
+  saleId:number
+  invoiceNo:string
+  employeeId:number
+  employeeName:string
+}
+export type ReturnHistoryEvent = HistoryEntry & (
+  | {kind:'return'; originalItemId:number; movementId:number; reason:string|null
+     sku:string; itemName:string; unitCode:string; decimalPlaces:number
+     quantityScaled:number; unitPriceMinor:number; grossMinor:number; discountMinor:number; totalMinor:number}
+  | {kind:'refund'; method:Refund['method']; amountMinor:number}
+)
+export interface HistoryInvoice {
+  saleId:number
+  invoiceNo:string
+  returnedMinor:number
+  refundedMinor:number
+  balanceMinor:number
+  refundDueMinor:number
+}
+export interface ReturnHistoryPage {
+  items:readonly ReturnHistoryEvent[]
+  invoices:readonly HistoryInvoice[]
+  more:boolean
+  nextCursor:HistoryCursor|null
+}

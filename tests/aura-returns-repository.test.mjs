@@ -634,3 +634,132 @@ test('session revocation, cashier access and unexpected ledger changes cannot se
   fail(repo.postRefund(req),'FORBIDDEN')
   assert.deepEqual(snapshot(repo.db),before)
 })
+
+function historyFixture(t){
+  const repo=shop(t)
+  ok(repo.postReturn({...proposal(repo),refunds:[refund(10),{...card(20),reference:'PRIVATE-123'}]}))
+  repo.db.exec("INSERT INTO users(id,role_id,username,display_name,password_hash) SELECT 3,id,'boss','Manager','test' FROM roles WHERE code='manager'")
+  repo.state.user={id:3,role:'manager'}
+  ok(repo.postRefund(settlement(repo,[{method:'wallet',amountMinor:40}])))
+  return repo
+}
+
+test('history shows original snapshots, reasons, separate employees and current totals once',t=>{
+  const repo=historyFixture(t)
+  repo.db.exec("UPDATE products SET name_en='Replacement' WHERE id=1; UPDATE product_variants SET sku='NEW' WHERE id=1")
+  const before=snapshot(repo.db)
+  const page=ok(repo.listHistory())
+  assert.equal(page.items.length,5)
+  assert.deepEqual(page.invoices,[{saleId:1,invoiceNo:'INV-000001',returnedMinor:150,refundedMinor:70,
+    balanceMinor:-80,refundDueMinor:80}])
+  const line=page.items.find(i=>i.kind==='return' && i.originalItemId===1)
+  assert.deepEqual([line.sku,line.itemName,line.employeeName,line.employeeId,line.reason,line.quantityScaled,
+    line.unitCode,line.decimalPlaces,line.discountMinor,line.totalMinor],['C','Cord','Owner',1,'مقاس غير مناسب',500,'m',3,1,50])
+  const wallet=page.items.find(i=>i.method==='wallet')
+  assert.deepEqual([wallet.employeeId,wallet.employeeName,wallet.amountMinor],[3,'Manager',40])
+  assert.ok(page.items.every(i=>i.invoiceNo==='INV-000001' && i.saleId===1))
+  assert.doesNotMatch(JSON.stringify(page),/PRIVATE|reference|password|cost|منى|customerId/i)
+  assert.deepEqual(snapshot(repo.db),before)
+})
+
+test('filter by invoice ID, exact number, employee and event kind without losing invoice context',t=>{
+  const repo=historyFixture(t)
+  const {listHistory}=repo
+  const page=ok(listHistory({invoice:{invoiceNo:' inv-000001 '},employeeId:3,kind:'refund'}))
+  assert.equal(page.items.length,1)
+  assert.equal(page.items[0].method,'wallet')
+  assert.equal(page.invoices[0].refundedMinor,70)
+  assert.equal(ok(listHistory({invoice:key,kind:'return'})).items.length,2)
+  assert.equal(ok(listHistory({kind:'refund',employeeId:1})).items.length,2)
+  for(const invoice of [{saleId:2},{invoiceNo:'INV-%'},{invoiceNo:"' OR 1=1 --"}]){
+    assert.deepEqual(ok(listHistory({invoice})),{items:[],invoices:[],more:false,nextCursor:null})
+  }
+})
+
+test('inclusive UTC dates select event dates with midnight, leap day and end of day',t=>{
+  const repo=historyFixture(t)
+  // Only edit timestamps in this disposable fixture.
+  repo.db.exec(`DROP TRIGGER items_no_update; DROP TRIGGER payments_no_update;
+    UPDATE sale_items SET created_at='2024-02-28 23:59:59' WHERE original_item_id IS NOT NULL;
+    UPDATE payments SET created_at=CASE id WHEN 2 THEN '2024-02-29 00:00:00'
+      WHEN 3 THEN '2024-02-29 23:59:59' ELSE '2024-03-01 00:00:00' END WHERE direction='refund'`)
+  assert.deepEqual(ok(repo.listHistory({from:'2024-02-29',to:'2024-02-29'})).items.map(i=>i.id),[3,2])
+  assert.equal(ok(repo.listHistory({to:'2024-02-28'})).items.length,2)
+  assert.equal(ok(repo.listHistory({from:'2024-03-01'})).items.length,1)
+})
+
+test('cursor handles tied timestamps, overlapping IDs and new payouts during traversal',t=>{
+  const repo=historyFixture(t)
+  repo.db.exec(`DROP TRIGGER items_no_update; DROP TRIGGER payments_no_update;
+    UPDATE sale_items SET created_at='2024-06-01 10:00:00';
+    UPDATE payments SET created_at='2024-06-01 10:00:00'`)
+  const all=ok(repo.listHistory())
+  const keyOf=i=>i.kind+'-'+i.id
+  const expected=all.items.map(keyOf)
+  assert.deepEqual(expected,['refund-4','refund-3','refund-2','return-4','return-3'])
+  let page=ok(repo.listHistory({limit:1}))
+  const seen=page.items.map(keyOf)
+  fail(repo.listHistory({cursor:page.nextCursor,kind:'return'}),'INVALID_INPUT')
+  ok(repo.postRefund(settlement(repo,[refund(80)])))
+  // Simulate a later insert with an earlier clock value.
+  repo.db.exec("UPDATE payments SET created_at='2024-05-01 00:00:00' WHERE id=5")
+  while(page.more){
+    page=ok(repo.listHistory({limit:2,cursor:page.nextCursor}))
+    seen.push(...page.items.map(keyOf))
+    assert.ok(seen.length<=5)
+    assert.equal(page.invoices[0].refundDueMinor,0)
+  }
+  assert.deepEqual(seen,expected)
+  assert.equal(page.nextCursor,null)
+  assert.equal(ok(repo.listHistory()).items.length,6)
+})
+
+test('history distinguishes unpaid credit from pending refunds and excludes normal sales',t=>{
+  const repo=shop(t,70)
+  assert.deepEqual(ok(repo.listHistory()).items,[])
+  repo.sell()
+  ok(repo.postReturn(proposal(repo,partial(1,500))))
+  assert.deepEqual(ok(repo.listHistory()).invoices,[{saleId:1,invoiceNo:'INV-000001',returnedMinor:50,
+    refundedMinor:0,balanceMinor:30,refundDueMinor:0}])
+  ok(repo.postReturn(proposal(repo)))
+  assert.equal(ok(repo.listHistory()).invoices[0].refundDueMinor,70)
+})
+
+test('history rejects unsafe filter objects and malformed cursors',t=>{
+  const {listHistory}=historyFixture(t)
+  let calls=0
+  const cursor=ok(listHistory({limit:1})).nextCursor
+  for(const input of [null,[],{limit:101},{limit:0},{limit:1.5},{employeeId:-1},{kind:'receipt'},
+    {from:'2023-02-29'},{from:'2024-04-31'},{to:'2025-01-01',from:'2025-01-02'},
+    {invoice:{saleId:1,invoiceNo:'X'}},{cursor:null},{cursor:{...cursor,id:0}},
+    {cursor:{...cursor,createdAt:'2024-06-01 24:00:00'}},{cursor:{...cursor,maxPaymentId:-1}},
+    {get limit(){calls++;return 1}},new Proxy({},{}),{userId:1}]){
+    fail(listHistory(input),'INVALID_INPUT')
+  }
+  assert.equal(calls,0)
+})
+
+test('history checks session, permission and transaction ownership even for empty lists',t=>{
+  const repo=shop(t)
+  repo.db.exec('BEGIN')
+  fail(repo.listHistory(),'BUSY')
+  assert.equal(repo.db.isTransaction,true)
+  repo.db.exec('ROLLBACK')
+  let count=0
+  const guarded=createReturnsRepository(repo.db,{...repo.permissions,requirePermission(k){
+    const user=repo.permissions.requirePermission(k)
+    return k==='invoices.all' && ++count===2?{...user}:user
+  }})
+  fail(guarded.listHistory(),'FORBIDDEN')
+  repo.state.user={id:2,role:'cashier'}
+  fail(repo.listHistory(),'FORBIDDEN')
+  repo.state.status='locked'
+  fail(repo.listHistory(),'FORBIDDEN')
+})
+
+test('history rejects corrupt return links',t=>{
+  const repo=historyFixture(t)
+  repo.db.exec("DROP TRIGGER items_no_update; UPDATE sale_items SET sku='BAD' WHERE id=3")
+  fail(repo.listHistory(),'FAILED')
+  assert.equal(repo.db.isTransaction,false)
+})

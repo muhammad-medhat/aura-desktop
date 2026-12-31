@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { createCustomerReads } from './customerReads.ts'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
-import type { InvoiceKey, PostRefund, Refund, PostReturn, PostedAdjustment, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
+import type { HistoryInvoice, ReturnHistoryEvent, ReturnHistoryFilter, ReturnHistoryPage, InvoiceKey, PostRefund, Refund, PostReturn, PostedAdjustment, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
 
 class Invalid extends Error {
   readonly code: ReturnError
@@ -353,32 +353,124 @@ function record(db:DatabaseSync, invoice:ReturnInvoice, request:PostReturn|PostR
     balanceMinor:after.balanceMinor}
 }
 
+function utcDate(value:unknown):value is string {
+  if (typeof value!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(value+'T00:00:00Z')
+  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0,10)===value
+}
+function timestamp(value:unknown):value is string {
+  return typeof value==='string' && utcDate(value.slice(0,10)) &&
+    /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(value)
+}
+function validId(value:number) { return Number.isSafeInteger(value) && value>0 }
+
+function historyFilter(input:ReturnHistoryFilter) {
+  check(input && typeof input==='object' && !isProxy(input),'INVALID_INPUT')
+  const fields = ['invoice','kind','employeeId','from','to','limit','cursor']
+  exact(input,fields.filter(k=>Object.hasOwn(input,k)))
+  const {invoice,kind,employeeId,from,to,limit=25,cursor} = {...input}
+  check(validId(limit) && limit<=100 && (kind===undefined || kind==='return' || kind==='refund') &&
+    (employeeId===undefined || validId(employeeId)) && (from===undefined || utcDate(from)) &&
+    (to===undefined || utcDate(to)) && (!from || !to || from<=to),'INVALID_INPUT')
+  const key = invoice===undefined ? undefined : lookup(invoice)
+  const scope = JSON.stringify([key?.value,kind,employeeId,from,to])
+  if (cursor!==undefined) {
+    exact(cursor,['createdAt','kind','id','maxItemId','maxPaymentId','scope'])
+    check(cursor.scope===scope && timestamp(cursor.createdAt) && validId(cursor.id) &&
+      (cursor.kind==='return' || cursor.kind==='refund') && (!kind || cursor.kind===kind) &&
+      validId(cursor.maxItemId) && Number.isSafeInteger(cursor.maxPaymentId) && cursor.maxPaymentId>=0 &&
+      cursor.id<=(cursor.kind==='return'?cursor.maxItemId:cursor.maxPaymentId),'INVALID_INPUT')
+  }
+  return {key,kind,employeeId,from,to,limit,scope,cursor:cursor && {...cursor}}
+}
+
+// Page the two independent ledgers before reading invoice summaries. Never
+// associate a refund with a particular item by matching employee or timestamp.
+function historyPage(db:DatabaseSync,filter:ReturnType<typeof historyFilter>,authorize:(owner:number)=>void):ReturnHistoryPage {
+  const {key,kind,employeeId,from,to,limit,scope,cursor} = filter
+  const maxItemId = cursor?.maxItemId ?? integer(db.prepare('SELECT coalesce(max(id),0) n FROM sale_items').get()?.n)
+  const maxPaymentId = cursor?.maxPaymentId ?? integer(db.prepare('SELECT coalesce(max(id),0) n FROM payments').get()?.n)
+  const args:(string|number)[] = [maxItemId,maxPaymentId]
+  const conditions:string[] = []
+  if (key) {conditions.push('e.sale_id=(SELECT id FROM sales WHERE '+key.sql+')'); args.push(key.value)}
+  if (kind) {conditions.push('e.kind=?'); args.push(kind)}
+  if (employeeId) {conditions.push('e.employee=?'); args.push(employeeId)}
+  if (from) {conditions.push('e.created_at>=?'); args.push(from+' 00:00:00')}
+  if (to) {conditions.push('e.created_at<=?'); args.push(to+' 23:59:59')}
+  if (cursor) {
+    conditions.push('(e.created_at,e.rank,e.id)<(?,?,?)')
+    args.push(cursor.createdAt,cursor.kind==='refund'?1:0,cursor.id)
+  }
+  const rows = db.prepare(`WITH events AS (
+    SELECT i.created_at,0 AS rank,i.id,'return' AS kind,i.sale_id,m.user_id AS employee
+      FROM sale_items i LEFT JOIN stock_movements m ON m.id=i.movement_id
+      WHERE i.original_item_id IS NOT NULL AND i.id<=?
+    UNION ALL
+    SELECT created_at,1,id,'refund',sale_id,user_id FROM payments WHERE direction='refund' AND id<=?
+  )
+  SELECT e.*,s.invoice_no,s.user_id AS owner,s.customer_id,u.display_name
+    FROM events e LEFT JOIN sales s ON s.id=e.sale_id LEFT JOIN users u ON u.id=e.employee
+    ${conditions.length?'WHERE '+conditions.join(' AND '):''}
+    ORDER BY e.created_at DESC,e.rank DESC,e.id DESC LIMIT ?`).all(...args,limit+1)
+  const invoices = new Map<number,HistoryInvoice>()
+  const details = db.prepare(`SELECT i.original_item_id,i.movement_id,m.notes,i.sku,i.item_name,i.unit_code,
+    u.decimal_places,i.quantity_scaled,i.unit_price_minor,i.gross_minor,i.discount_minor,i.total_minor
+    FROM sale_items i JOIN stock_movements m ON m.id=i.movement_id
+    JOIN product_variants v ON v.id=i.variant_id JOIN units u ON u.id=v.unit_id WHERE i.id=?`)
+  const payment = db.prepare('SELECT method,amount_minor FROM payments WHERE id=?')
+  const refunded = db.prepare("SELECT coalesce(sum(amount_minor),0) n FROM payments WHERE sale_id=? AND direction='refund'")
+  const items = rows.slice(0,limit).map((r):ReturnHistoryEvent=>{
+    const saleId = integer(r.sale_id,1), invoiceNo = label(r.invoice_no)
+    if (!invoices.has(saleId)) {
+      const owner = integer(r.owner,1)
+      authorize(owner)
+      const invoice = reconstruct(db,saleId,invoiceNo,owner,r.customer_id===null?null:integer(r.customer_id,1))
+      const returnedMinor = invoice.lines.reduce((n,l)=>n+(l.originalNetMinor-l.remainingNetMinor),0)
+      const refundedMinor = integer(refunded.get(saleId)?.n)
+      check(refundedMinor<=returnedMinor)
+      invoices.set(saleId,{saleId,invoiceNo,returnedMinor,refundedMinor,
+        balanceMinor:invoice.balanceMinor,refundDueMinor:invoice.refundDueMinor})
+    }
+    check(timestamp(r.created_at))
+    const id = integer(r.id,1)
+    const common = {id,saleId,invoiceNo,createdAt:r.created_at,employeeId:integer(r.employee,1),
+      employeeName:label(r.display_name)}
+    if (r.kind==='refund') {
+      const p = payment.get(id)
+      check(p && (p.method==='cash'||p.method==='card'||p.method==='wallet'||p.method==='transfer'))
+      return {...common,kind:'refund',method:p.method,amountMinor:integer(p.amount_minor,1)}
+    }
+    const i = details.get(id)
+    check(i && (i.notes===null || typeof i.notes==='string'))
+    return {...common,kind:'return',originalItemId:integer(i.original_item_id,1),
+      movementId:integer(i.movement_id,1),reason:i.notes,sku:label(i.sku),itemName:label(i.item_name),
+      unitCode:label(i.unit_code),decimalPlaces:integer(i.decimal_places),quantityScaled:integer(i.quantity_scaled,1),
+      unitPriceMinor:integer(i.unit_price_minor),grossMinor:integer(i.gross_minor),
+      discountMinor:integer(i.discount_minor),totalMinor:integer(i.total_minor)}
+  })
+  const last = items.at(-1)
+  const more = rows.length>limit
+  const nextCursor = more && last ? {createdAt:last.createdAt,kind:last.kind,id:last.id,maxItemId,maxPaymentId,scope} : null
+  return {items,invoices:[...invoices.values()],more,nextCursor}
+}
+
 export function createReturnsRepository(db:DatabaseSync,permissions:PermissionService) {
-  function transact<T>(count:number, mode:'read'|'write',
-    prepare:()=>{key:InvoiceKey; project:(invoice:ReturnInvoice,context:Context)=>T}):ReturnResult<T> {
+  type Actor = ReturnType<PermissionService['requirePermission']>
+  function transaction<T>(mode:'read'|'write', prepare:(actor:Actor)=>{
+    run:()=>T; recheck:()=>void
+  }):ReturnResult<T> {
     try {
       const actor = permissions.requirePermission('sales.return')
       check(actor && Number.isSafeInteger(actor.id) && actor.id>0,'FORBIDDEN')
-      check(count === 1,'INVALID_INPUT')
-      const {key,project} = prepare()
-      const query = lookup(key)
+      const {run,recheck} = prepare(actor)
       check(!db.isTransaction,'BUSY')
       db.exec(mode==='write'?'BEGIN IMMEDIATE':'BEGIN')
       try {
         if (mode==='write') check(permissions.requirePermission('sales.return')===actor,'FORBIDDEN')
-        const header = db.prepare(`SELECT id,invoice_no,user_id,customer_id,instr(invoice_no,char(0)) AS nul
-          FROM sales WHERE ${query.sql}`).get(query.value)
-        check(header,'NOT_FOUND')
-        const owner = integer(header.user_id,1)
-        check(permissions.requireInvoice(owner) === actor,'FORBIDDEN')
-        check(header.nul === 0)
-        const customerId = header.customer_id === null ? null : integer(header.customer_id,1)
-        if (customerId !== null) check(db.prepare('SELECT 1 FROM customers WHERE id=?').get(customerId))
-        const invoice = reconstruct(db,integer(header.id,1),label(header.invoice_no),owner,customerId)
-        const data = project(invoice,{actorId:actor.id,owner,customerId})
+        const data = run()
         if (mode==='read') db.exec('COMMIT')
-        check(permissions.requirePermission('sales.return') === actor &&
-          permissions.requireInvoice(owner) === actor,'FORBIDDEN')
+        check(permissions.requirePermission('sales.return')===actor,'FORBIDDEN')
+        recheck()
         if (mode==='write') db.exec('COMMIT')
         return {ok:true,data}
       } finally {
@@ -394,6 +486,39 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
       if (e instanceof Error && 'code' in e && e.code === 'ERR_OUT_OF_RANGE') return {ok:false,code:'AMOUNT_OVERFLOW'}
       return {ok:false,code:'FAILED'}
     }
+  }
+  function transact<T>(count:number, mode:'read'|'write',
+    prepare:()=>{key:InvoiceKey; project:(invoice:ReturnInvoice,context:Context)=>T}):ReturnResult<T> {
+    return transaction(mode,actor=>{
+      check(count===1,'INVALID_INPUT')
+      const {key,project} = prepare()
+      const query = lookup(key)
+      let owner:number
+      const run = ()=>{
+        const header = db.prepare(`SELECT id,invoice_no,user_id,customer_id,instr(invoice_no,char(0)) AS nul
+          FROM sales WHERE ${query.sql}`).get(query.value)
+        check(header,'NOT_FOUND')
+        owner = integer(header.user_id,1)
+        check(permissions.requireInvoice(owner) === actor,'FORBIDDEN')
+        check(header.nul === 0)
+        const customerId = header.customer_id === null ? null : integer(header.customer_id,1)
+        if (customerId !== null) check(db.prepare('SELECT 1 FROM customers WHERE id=?').get(customerId))
+        const invoice = reconstruct(db,integer(header.id,1),label(header.invoice_no),owner,customerId)
+        return project(invoice,{actorId:actor.id,owner,customerId})
+      }
+      return {run,recheck:()=>check(permissions.requireInvoice(owner)===actor,'FORBIDDEN')}
+    })
+  }
+
+  function listHistory(filter:ReturnHistoryFilter={}):ReturnResult<ReturnHistoryPage> {
+    return transaction('read',actor=>{
+      const recheck = ()=>check(permissions.requirePermission('invoices.all')===actor,'FORBIDDEN')
+      recheck()
+      check(arguments.length<=1,'INVALID_INPUT')
+      const options = historyFilter(filter)
+      const run = ()=>historyPage(db,options,owner=>check(permissions.requireInvoice(owner)===actor,'FORBIDDEN'))
+      return {run,recheck}
+    })
   }
   function getInvoice(key:InvoiceKey):ReturnResult<ReturnInvoice> {
     return transact<ReturnInvoice>(arguments.length,'read',()=>({key,project:invoice=>invoice}))
@@ -416,5 +541,5 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
       return {key:{saleId:request.saleId},project:(invoice,ctx)=>record(db,invoice,request,ctx)}
     })
   }
-  return Object.freeze({getInvoice,quoteReturn,postReturn,postRefund})
+  return Object.freeze({getInvoice,quoteReturn,postReturn,postRefund,listHistory})
 }
