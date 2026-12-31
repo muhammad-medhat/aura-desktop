@@ -1,0 +1,211 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { runMigrations } from '../src/main/database/migrate.ts'
+import { createPolicy } from '../src/main/editionPolicy.ts'
+import { createPermissionService } from '../src/main/services/permissionService.ts'
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(),'aura-checkout-'))
+  const file = join(dir,'shop.db')
+  const db = new DatabaseSync(file)
+  t.after(()=>{ db.close(); rmSync(dir,{recursive:true,force:true,maxRetries:5}) })
+  db.exec('PRAGMA foreign_keys=ON')
+  runMigrations(db)
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
+      SELECT 1,id,'owner','Owner','fixture' FROM roles WHERE code='admin';
+    INSERT INTO users(id,role_id,username,display_name,password_hash)
+      SELECT 2,id,'clerk','Clerk','fixture' FROM roles WHERE code='cashier';
+    INSERT INTO customers(name) VALUES('منى');
+    INSERT INTO products(id,name_en) VALUES(1,'Cord'),(2,'Ring');
+    INSERT INTO product_variants(id,product_id,unit_id,sku,barcode,cost_minor,price_minor)
+      SELECT 1,1,id,'C','00123',50,101 FROM units WHERE code='m';
+    INSERT INTO product_variants(id,product_id,unit_id,sku,barcode,cost_minor,price_minor)
+      SELECT 2,2,id,'R','ABC',20,100 FROM units WHERE code='pcs';
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+      VALUES(1,1,'opening',1500),(2,1,'opening',2)`)
+  return {db,file}
+}
+const cord={variantId:1,quantityScaled:500,expectedPriceMinor:101,discountMinor:0}
+const ring={variantId:2,quantityScaled:1,expectedPriceMinor:100,discountMinor:0}
+const cash=tenderedMinor=>({method:'cash',tenderedMinor})
+const card=amountMinor=>({method:'card',amountMinor})
+
+import { createSalesCartService } from '../src/main/services/salesCartService.ts'
+import { revision,simulate } from '../docs/returns/reference.mjs'
+
+const full={mode:'full'}
+const partial=(originalItemId,quantityScaled)=>({mode:'partial',lines:[{originalItemId,quantityScaled}]})
+const refund=amountMinor=>({method:'cash',amountMinor})
+function shop(t,paid=150,customerId=1,free=false){
+  const {db,file}=fixture(t)
+  const state={status:'authenticated',user:{id:1,role:'admin'},mustChangePassword:false}
+  const permissions=createPermissionService({getStateForAuthorization:()=>state},createPolicy(false,paid<150?'pro':'standard'))
+  const sales=createSalesCartService(db,permissions)
+  function sell(){
+    const result=sales.postSale({lines:[{...cord,discountMinor:free?51:1},ring],discountMinor:0,
+      expectedTotalMinor:free?100:150,customerId,payments:paid?[cash(paid)]:[]})
+    assert.ok(result.ok,JSON.stringify(result))
+    return result.data.saleId
+  }
+  const saleId=sell()
+  const request=(selection,expectedReturnMinor,expectedRefundableMinor,refunds=[])=>({
+    saleId,expected:revision(db,saleId),selection,expectedReturnMinor,expectedRefundableMinor,refunds,reason:'Exchange'
+  })
+  const post=(...args)=>simulate(db,permissions,request(...args))
+  return {db,file,permissions,state,post,sell,...createReturnsRepository(db,permissions)}
+}
+function snapshot(db){
+  return ['sales','payments','sale_items','stock_movements','customer_balances','sale_balances']
+    .map(table=>db.prepare('SELECT * FROM '+table).all())
+}
+
+import { createReturnsRepository } from '../src/main/database/returnsRepository.ts'
+const key={saleId:1}
+function ok(r){assert.equal(r.ok,true,JSON.stringify(r));return r.data}
+function fail(r,code){assert.deepEqual(r,{ok:false,code})}
+
+test('number and ID agree, searches are exact and bound, snapshot stays private',t=>{
+  const {db,getInvoice}=shop(t)
+  const before=snapshot(db)
+  const result=ok(getInvoice(key))
+  assert.deepEqual(ok(getInvoice({invoiceNo:'  inv-000001  '})),result)
+  for(const invoiceNo of ['INV-','INV-%',"' OR 1=1 --"]) fail(getInvoice({invoiceNo}),'NOT_FOUND')
+  fail(getInvoice({saleId:20}),'NOT_FOUND')
+  assert.deepEqual(result.revision,{lastItemId:2,lastPaymentId:1})
+  assert.deepEqual(result.lines[0],{originalItemId:1,sku:'C',itemName:'Cord',unitCode:'m',decimalPlaces:3,
+    unitPriceMinor:101,soldScaled:500,eligible:true,originalDiscountMinor:1,originalNetMinor:50,
+    returnedScaled:0,remainingScaled:500,remainingNetMinor:50,remainingDiscountMinor:1})
+  assert.doesNotMatch(JSON.stringify(result),/cost|منى|customerId|reference|userId/i)
+  assert.deepEqual(snapshot(db),before)
+})
+
+test('reject ambiguous, malformed and executable search keys without invoking getters',t=>{
+  const {getInvoice}=shop(t)
+  let calls=0
+  for(const bad of [null,{},[],{saleId:0},{saleId:1.1},{saleId:'1'},{saleId:2**53},{invoiceNo:'  '},
+    {invoiceNo:'INV-000001\0x'},{...key,invoiceNo:'INV-000001'},new Proxy(key,{}),
+    {get saleId(){calls++;return 1}}]) fail(getInvoice(bad),'INVALID_INPUT')
+  fail(getInvoice(key,true),'INVALID_INPUT')
+  assert.equal(calls,0)
+})
+
+test('partial returns preserve cumulative rounding, historical labels and original units',t=>{
+  const {db,getInvoice,post}=shop(t)
+  post(partial(1,250),25,25,[refund(10)])
+  db.exec(`UPDATE product_variants SET sku='REPLACED',price_minor=42,cost_minor=3,is_active=0 WHERE id=1;
+    UPDATE products SET name_en='New',is_active=0 WHERE id=1`)
+  const r=ok(getInvoice(key))
+  const l=r.lines[0]
+  assert.deepEqual([l.itemName,l.sku,l.unitPriceMinor,l.returnedScaled,l.remainingScaled,
+    l.remainingNetMinor,l.remainingDiscountMinor],['Cord','C',101,250,250,25,0])
+  assert.deepEqual([r.netMinor,r.paidMinor,r.balanceMinor,r.refundDueMinor],[125,140,-15,15])
+  assert.deepEqual(r.revision,{lastItemId:3,lastPaymentId:2})
+  post(partial(1,250),25,40)
+  const remaining=ok(getInvoice(key))
+  assert.equal(remaining.eligible,true)
+  assert.equal(remaining.lines[0].eligible,false)
+  assert.equal(remaining.lines[1].eligible,true)
+})
+
+test('exhausted invoice remains visible for a pending refund and later settlement',t=>{
+  const {post,getInvoice}=shop(t,150,null)
+  post(full,150,150,[refund(20),card(30)])
+  const r=ok(getInvoice(key))
+  assert.equal(r.eligible,false)
+  assert.ok(r.lines.every(l=>l.remainingScaled===0 && l.remainingNetMinor===0))
+  assert.equal(r.refundDueMinor,100)
+  post(undefined,undefined,100,[refund(100)])
+  const settled=ok(getInvoice(key))
+  assert.equal(settled.refundDueMinor,0)
+  assert.equal(settled.revision.lastPaymentId,4)
+})
+
+test('unpaid sale and credit return reduce debt before refund entitlement',t=>{
+  const {getInvoice,post}=shop(t,0)
+  assert.equal(ok(getInvoice(key)).revision.lastPaymentId,0)
+  post(partial(1,500),50,0)
+  const r=ok(getInvoice(key))
+  assert.deepEqual([r.netMinor,r.paidMinor,r.balanceMinor,r.refundDueMinor],[100,0,100,0])
+})
+
+test('fully discounted items still carry returnable physical quantity',t=>{
+  const {getInvoice}=shop(t,100,1,true)
+  const l=ok(getInvoice(key)).lines[0]
+  assert.deepEqual([l.eligible,l.remainingNetMinor,l.remainingScaled],[true,0,500])
+})
+
+test('staff permissions and session replacement guard lookup and result release',t=>{
+  const {db,state,permissions,getInvoice}=shop(t)
+  state.user={id:2,role:'cashier'}
+  fail(getInvoice(key),'FORBIDDEN')
+  fail(getInvoice({saleId:999}),'FORBIDDEN')
+  state.user={id:2,role:'manager'}
+  ok(getInvoice(key))
+  let checks=0
+  const changing=createReturnsRepository(db,{...permissions,requireInvoice(id){
+    const user=permissions.requireInvoice(id)
+    return ++checks===2?{...user}:user
+  }})
+  fail(changing.getInvoice(key),'FORBIDDEN')
+  state.status='locked'
+  fail(getInvoice(key),'FORBIDDEN')
+  assert.equal(db.isTransaction,false)
+})
+
+test('caller transaction stays open and an empty header cannot be returned',t=>{
+  const {db,getInvoice}=shop(t)
+  db.exec('BEGIN')
+  fail(getInvoice(key),'BUSY')
+  assert.equal(db.isTransaction,true)
+  db.exec("ROLLBACK; INSERT INTO sales(invoice_no,user_id) VALUES('EMPTY',1)")
+  fail(getInvoice({invoiceNo:'EMPTY'}),'NOT_RETURNABLE')
+  assert.equal(db.isTransaction,false)
+})
+
+for(const [name,sql] of [
+  ['movement','DROP TRIGGER stock_no_update; UPDATE stock_movements SET quantity_change_scaled=1 WHERE movement_type=\'customer_return\''],
+  ['snapshot',"DROP TRIGGER items_no_update; UPDATE sale_items SET sku='BAD' WHERE id=3"],
+  ['discount','DROP TRIGGER items_no_update; UPDATE sale_items SET discount_minor=0,gross_minor=25 WHERE id=3'],
+  ['over-return','DROP TRIGGER items_no_update; UPDATE sale_items SET quantity_scaled=501 WHERE id=3'],
+  ['overpayment','DROP TRIGGER payments_no_update; UPDATE payments SET amount_minor=151'],
+  ['view','DROP VIEW sale_balances; CREATE VIEW sale_balances AS SELECT id sale_id,invoice_no,customer_id,999 net_minor,150 paid_minor,849 balance_minor FROM sales']
+]) test('fail closed on corrupted '+name,t=>{
+  const {db,getInvoice,post}=shop(t)
+  post(partial(1,250),25,25)
+  db.exec(sql)
+  fail(getInvoice(key),'FAILED')
+  assert.equal(db.isTransaction,false)
+})
+
+test('a displaced return cannot reopen the original or be claimed on a second invoice',t=>{
+  const {db,sell,post,getInvoice}=shop(t)
+  sell()
+  post(partial(1,250),25,25)
+  db.exec('DROP TRIGGER items_no_update; UPDATE sale_items SET sale_id=2 WHERE original_item_id=1')
+  fail(getInvoice(key),'FAILED')
+  fail(getInvoice({saleId:2}),'FAILED')
+})
+
+test('one snapshot per lookup even when a second connection commits between header and items',t=>{
+  const {db,file,permissions,post}=shop(t)
+  db.exec('PRAGMA journal_mode=WAL')
+  const reader=new DatabaseSync(file)
+  try {
+    let changed=false
+    const repo=createReturnsRepository(reader,{...permissions,requireInvoice(owner){
+      if(!changed){
+        changed=true
+        post(partial(1,250),25,25)
+      }
+      return permissions.requireInvoice(owner)
+    }})
+    const first=ok(repo.getInvoice(key))
+    assert.deepEqual([first.lines[0].returnedScaled,first.netMinor,first.revision.lastItemId],[0,150,2])
+    const next=ok(repo.getInvoice(key))
+    assert.deepEqual([next.lines[0].returnedScaled,next.netMinor,next.revision.lastItemId],[250,125,3])
+  } finally {reader.close()}
+})
