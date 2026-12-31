@@ -64,3 +64,19 @@ export interface ReturnQuote {
   newRefundDueMinor:number // incremental entitlement only
   refundableMinor:number // previous plus incremental
 }
+
+export interface PostReturn extends ReturnRequest {
+  reason:string
+  expectedReturnMinor:number
+  expectedRefundableMinor:number
+  refunds:readonly [] // 6.8.4 records the return only. Payouts remain pending.
+}
+export interface PostedAdjustment {
+  saleId:number
+  revision:Revision
+  returnItemIds:readonly number[]
+  paymentIds:readonly number[]
+  returnedMinor:number
+  refundedMinor:number
+  balanceMinor:number
+}

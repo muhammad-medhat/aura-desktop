@@ -1,7 +1,8 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { createCustomerReads } from './customerReads.ts'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
-import type { InvoiceKey, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
+import type { InvoiceKey, PostReturn, PostedAdjustment, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
 
 class Invalid extends Error {
   readonly code: ReturnError
@@ -195,8 +196,89 @@ function calculate(invoice:ReturnInvoice,request:ReturnRequest): ReturnQuote {
     newRefundDueMinor,refundableMinor}
 }
 
+function copyPost(input: PostReturn): PostReturn {
+  exact(input,['saleId','selection','expected','reason','expectedReturnMinor','expectedRefundableMinor','refunds'])
+  const {saleId,selection,expected,reason,expectedReturnMinor,expectedRefundableMinor,refunds} = input
+  check(typeof reason==='string' && /[^\s\p{C}\p{M}]/u.test(reason) &&
+    !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]/u.test(reason) &&
+    reason.trim().length<=1000 && Array.from(reason.trim()).length<=500,'INVALID_INPUT')
+  check(Number.isSafeInteger(expectedReturnMinor) && expectedReturnMinor>=0 &&
+    Number.isSafeInteger(expectedRefundableMinor) && expectedRefundableMinor>=0,'INVALID_INPUT')
+  check(!isProxy(refunds) && Array.isArray(refunds) && Object.getPrototypeOf(refunds)===Array.prototype &&
+    refunds.length===0 && Reflect.ownKeys(refunds).length===1,'INVALID_REFUND')
+  return {...copyRequest({saleId,selection,expected}),reason:reason.trim(),
+    expectedReturnMinor,expectedRefundableMinor,refunds:[]}
+}
+
+type Context = {actorId:number; owner:number; customerId:number|null}
+
+// Called only by the transaction owner, after BEGIN IMMEDIATE and a fresh invoice read.
+function record(db:DatabaseSync, invoice:ReturnInvoice, request:PostReturn, context:Context):PostedAdjustment {
+  const {actorId,owner,customerId} = context
+  const {saleId,invoiceNo} = invoice
+  const quote = calculate(invoice,request)
+  check(quote.returnMinor===request.expectedReturnMinor &&
+    quote.refundableMinor===request.expectedRefundableMinor,'STALE_INVOICE')
+
+  function account() {
+    if (customerId===null) return null
+    const result = createCustomerReads(db).getCustomerBalance(customerId)
+    if (!result.ok) throw new Invalid(result.code==='BUSY'?'BUSY':'FAILED')
+    return result.data
+  }
+  const before = account()
+  if (before) integer(before.refundDueMinor+quote.newRefundDueMinor)
+  const source = db.prepare('SELECT variant_id FROM sale_items WHERE id=? AND sale_id=? AND original_item_id IS NULL')
+  const stock = db.prepare('SELECT quantity_scaled FROM inventory_balances WHERE variant_id=?')
+  const targets = new Map<number,number>()
+  const plan = quote.lines.map(line=>{
+    const variant = integer(source.get(line.originalItemId,saleId)?.variant_id,1)
+    const start = targets.get(variant) ?? integer(stock.get(variant)?.quantity_scaled)
+    targets.set(variant,integer(start+line.quantityScaled))
+    return {line,variant}
+  })
+  const movement = db.prepare(`INSERT INTO stock_movements
+    (variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(?,?,'customer_return',?,?) RETURNING id`)
+  // Copy historical labels, price and private cost directly from the original sale.
+  const item = db.prepare(`INSERT INTO sale_items(sale_id,variant_id,movement_id,original_item_id,sku,item_name,
+    unit_code,quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor,discount_minor)
+    SELECT sale_id,variant_id,?,id,sku,item_name,unit_code,?,unit_price_minor,unit_cost_minor,?,?
+    FROM sale_items WHERE sale_id=? AND id=? AND original_item_id IS NULL RETURNING id`)
+  const written = plan.map(({line,variant})=>{
+    const movementId = integer(movement.get(variant,actorId,line.quantityScaled,request.reason)?.id,1)
+    const id = integer(item.get(movementId,line.quantityScaled,line.grossMinor,line.discountMinor,
+      saleId,line.originalItemId)?.id,1)
+    return {id,movementId,line}
+  })
+  const rows = db.prepare(`SELECT i.id,i.original_item_id,i.movement_id,i.quantity_scaled,i.total_minor,
+      i.discount_minor,m.user_id,m.notes FROM sale_items i JOIN stock_movements m ON m.id=i.movement_id
+      WHERE i.sale_id=? AND i.id>? ORDER BY i.id`).all(saleId,invoice.revision.lastItemId)
+  check(rows.length===written.length)
+  for (const [i,{id,movementId,line}] of written.entries()) {
+    const row = rows[i]
+    check(row.id===id && row.original_item_id===line.originalItemId && row.movement_id===movementId &&
+      row.quantity_scaled===line.quantityScaled && row.total_minor===line.totalMinor &&
+      row.discount_minor===line.discountMinor && row.user_id===actorId && row.notes===request.reason)
+  }
+  for (const [variant,target] of targets) check(stock.get(variant)?.quantity_scaled===target)
+  const after = reconstruct(db,saleId,invoiceNo,owner,customerId)
+  check(after.netMinor===quote.remainingNetMinor && after.paidMinor===invoice.paidMinor &&
+    after.revision.lastPaymentId===invoice.revision.lastPaymentId &&
+    after.balanceMinor===invoice.balanceMinor-quote.returnMinor && after.refundDueMinor===quote.refundableMinor)
+  if (before) {
+    const current = account()
+    check(current && current.owedMinor===before.owedMinor-quote.debtReductionMinor &&
+      current.refundDueMinor===before.refundDueMinor+quote.newRefundDueMinor &&
+      current.balanceMinor===before.balanceMinor-quote.returnMinor)
+  }
+  return {saleId,revision:after.revision,returnItemIds:written.map(entry=>entry.id),paymentIds:[],
+    returnedMinor:quote.returnMinor,refundedMinor:0,balanceMinor:after.balanceMinor}
+}
+
 export function createReturnsRepository(db:DatabaseSync,permissions:PermissionService) {
-  function read<T>(count:number, prepare:()=>{key:InvoiceKey; project:(invoice:ReturnInvoice)=>T}):ReturnResult<T> {
+  function transact<T>(count:number, mode:'read'|'write',
+    prepare:()=>{key:InvoiceKey; project:(invoice:ReturnInvoice,context:Context)=>T}):ReturnResult<T> {
     try {
       const actor = permissions.requirePermission('sales.return')
       check(actor && Number.isSafeInteger(actor.id) && actor.id>0,'FORBIDDEN')
@@ -204,8 +286,9 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
       const {key,project} = prepare()
       const query = lookup(key)
       check(!db.isTransaction,'BUSY')
-      db.exec('BEGIN')
+      db.exec(mode==='write'?'BEGIN IMMEDIATE':'BEGIN')
       try {
+        if (mode==='write') check(permissions.requirePermission('sales.return')===actor,'FORBIDDEN')
         const header = db.prepare(`SELECT id,invoice_no,user_id,customer_id,instr(invoice_no,char(0)) AS nul
           FROM sales WHERE ${query.sql}`).get(query.value)
         check(header,'NOT_FOUND')
@@ -215,10 +298,11 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
         const customerId = header.customer_id === null ? null : integer(header.customer_id,1)
         if (customerId !== null) check(db.prepare('SELECT 1 FROM customers WHERE id=?').get(customerId))
         const invoice = reconstruct(db,integer(header.id,1),label(header.invoice_no),owner,customerId)
-        const data = project(invoice)
-        db.exec('COMMIT')
+        const data = project(invoice,{actorId:actor.id,owner,customerId})
+        if (mode==='read') db.exec('COMMIT')
         check(permissions.requirePermission('sales.return') === actor &&
           permissions.requireInvoice(owner) === actor,'FORBIDDEN')
+        if (mode==='write') db.exec('COMMIT')
         return {ok:true,data}
       } finally {
         if (db.isTransaction) {
@@ -235,13 +319,19 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
     }
   }
   function getInvoice(key:InvoiceKey):ReturnResult<ReturnInvoice> {
-    return read<ReturnInvoice>(arguments.length,()=>({key,project:invoice=>invoice}))
+    return transact<ReturnInvoice>(arguments.length,'read',()=>({key,project:invoice=>invoice}))
   }
   function quoteReturn(input:ReturnRequest):ReturnResult<ReturnQuote> {
-    return read<ReturnQuote>(arguments.length,()=>{
+    return transact<ReturnQuote>(arguments.length,'read',()=>{
       const request = copyRequest(input)
       return {key:{saleId:request.saleId},project:invoice=>calculate(invoice,request)}
     })
   }
-  return Object.freeze({getInvoice,quoteReturn})
+  function postReturn(input:PostReturn):ReturnResult<PostedAdjustment> {
+    return transact<PostedAdjustment>(arguments.length,'write',()=>{
+      const request = copyPost(input)
+      return {key:{saleId:request.saleId},project:(invoice,ctx)=>record(db,invoice,request,ctx)}
+    })
+  }
+  return Object.freeze({getInvoice,quoteReturn,postReturn})
 }

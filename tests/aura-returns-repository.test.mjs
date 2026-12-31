@@ -335,3 +335,158 @@ test('quote respects caller transactions, cashier restrictions and session repla
   repo.state.status='locked'
   fail(repo.quoteReturn(req),'FORBIDDEN')
 })
+
+function proposal(repo,selection=full){
+  const q=quote(repo,selection)
+  return {saleId:q.saleId,expected:q.revision,selection,reason:'  مقاس غير مناسب  ',
+    expectedReturnMinor:q.returnMinor,expectedRefundableMinor:q.refundableMinor,refunds:[]}
+}
+function inventory(db){
+  return db.prepare('SELECT quantity_scaled n FROM inventory_balances ORDER BY variant_id').all().map(r=>r.n)
+}
+
+test('post a partial return with historical values and the actual manager, then return the rest',t=>{
+  const repo=shop(t)
+  const {db,state}=repo
+  const before=snapshot(db)
+  db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
+    SELECT 3,id,'manager','Manager','fixture' FROM roles WHERE code='manager';
+    UPDATE product_variants SET sku='REPLACED',price_minor=500,cost_minor=99,is_active=0 WHERE id=1;
+    UPDATE products SET name_en='Changed',is_active=0 WHERE id=1`)
+  state.user={id:3,role:'manager'}
+  const input=proposal(repo,partial(1,250))
+  const result=ok(repo.postReturn(input))
+  assert.deepEqual(result,{saleId:1,revision:{lastItemId:3,lastPaymentId:1},returnItemIds:[3],
+    paymentIds:[],returnedMinor:25,refundedMinor:0,balanceMinor:-25})
+  const row=db.prepare(`SELECT i.sale_id,i.original_item_id,i.sku,i.item_name,i.unit_code,i.unit_price_minor,
+    i.unit_cost_minor,i.discount_minor,i.total_minor,m.movement_type,m.quantity_change_scaled,m.user_id,m.notes
+    FROM sale_items i JOIN stock_movements m ON m.id=i.movement_id WHERE i.id=3`).get()
+  assert.deepEqual(Object.values(row),[1,1,'C','Cord','m',101,50,1,25,'customer_return',250,3,'مقاس غير مناسب'])
+  assert.deepEqual(inventory(db),[1250,1])
+  fail(repo.postReturn(input),'STALE_INVOICE')
+  const rest=ok(repo.postReturn(proposal(repo)))
+  assert.equal(rest.returnedMinor,125)
+  assert.deepEqual(inventory(db),[1500,2])
+  assert.equal(ok(repo.getInvoice(key)).eligible,false)
+  assert.equal(ok(repo.getInvoice(key)).refundDueMinor,150)
+  const after=snapshot(db)
+  for(let i=0;i<4;i++) assert.deepEqual(after[i].slice(0,before[i].length),before[i])
+  assert.equal(after[0].length,1)
+  assert.equal(after[1].length,1)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
+})
+
+test('credit returns cancel only the selected invoice debt and preserve unrelated debt',t=>{
+  const repo=shop(t,70)
+  repo.sell()
+  const account=()=>repo.db.prepare('SELECT balance_minor n FROM customer_balances WHERE customer_id=1').get().n
+  assert.equal(account(),160)
+  assert.equal(ok(repo.postReturn(proposal(repo,partial(1,500)))).balanceMinor,30)
+  assert.equal(account(),110)
+  assert.equal(ok(repo.postReturn(proposal(repo))).balanceMinor,-70)
+  assert.equal(account(),10)
+  assert.equal(ok(repo.getInvoice({saleId:2})).balanceMinor,80)
+})
+
+test('fully discounted stock is restored once with no new payout',t=>{
+  const repo=shop(t,100,1,true)
+  const result=ok(repo.postReturn(proposal(repo,partial(1,500))))
+  assert.equal(result.returnedMinor,0)
+  assert.equal(result.balanceMinor,0)
+  assert.deepEqual(inventory(repo.db),[1500,1])
+})
+
+test('reason, employee identity, quote amounts and payout boundary are enforced',t=>{
+  const repo=shop(t)
+  const req=proposal(repo)
+  const before=snapshot(repo.db)
+  let reads=0
+  for(const reason of [null,1,'','  ','\u200b','\u0301','a\nb','x'.repeat(501)]){
+    fail(repo.postReturn({...req,reason}),'INVALID_INPUT')
+  }
+  for(const bad of [{...req,userId:2},{...req,get reason(){reads++;return 'x'}}, {...req,expectedReturnMinor:-1}]){
+    fail(repo.postReturn(bad),'INVALID_INPUT')
+  }
+  fail(repo.postReturn({...req,refunds:[refund(1)]}),'INVALID_REFUND')
+  fail(repo.postReturn({...req,expectedRefundableMinor:0}),'STALE_INVOICE')
+  fail(repo.postReturn({...req,expectedReturnMinor:0}),'STALE_INVOICE')
+  assert.equal(reads,0)
+  assert.deepEqual(snapshot(repo.db),before)
+})
+
+test('two connections serialize a competing fractional return and reject the stale retry',t=>{
+  const repo=shop(t,150,null)
+  const input=proposal(repo,partial(1,100))
+  const b=new DatabaseSync(repo.file)
+  try {
+    b.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0')
+    const other=createReturnsRepository(b,repo.permissions)
+    let racing
+    const first=createReturnsRepository(repo.db,{...repo.permissions,requireInvoice(id){
+      if(!racing) racing=other.postReturn(input)
+      return repo.permissions.requireInvoice(id)
+    }})
+    ok(first.postReturn(input))
+    fail(racing,'BUSY')
+    fail(other.postReturn(input),'STALE_INVOICE')
+    assert.deepEqual(inventory(b),[1100,1])
+    assert.equal(b.prepare("SELECT count(*) n FROM stock_movements WHERE movement_type='customer_return'").get().n,1)
+  } finally {b.close()}
+})
+
+test('payment-only revision changes invalidate the pending return request',t=>{
+  const repo=shop(t)
+  ok(repo.postReturn(proposal(repo,partial(1,250))))
+  const input=proposal(repo)
+  repo.post(undefined,undefined,25,[refund(10)])
+  const before=snapshot(repo.db)
+  fail(repo.postReturn(input),'STALE_INVOICE')
+  assert.deepEqual(snapshot(repo.db),before)
+})
+
+test('session loss before commit rolls back, and unauthorized actors cannot write',t=>{
+  const repo=shop(t)
+  const req=proposal(repo)
+  const before=snapshot(repo.db)
+  let calls=0
+  const protectedRepo=createReturnsRepository(repo.db,{...repo.permissions,requirePermission(k){
+    if(++calls===3) repo.state.status='locked'
+    return repo.permissions.requirePermission(k)
+  }})
+  fail(protectedRepo.postReturn(req),'FORBIDDEN')
+  assert.equal(calls,3)
+  repo.state.status='authenticated'
+  repo.state.user={id:2,role:'cashier'}
+  fail(repo.postReturn(req),'FORBIDDEN')
+  assert.deepEqual(snapshot(repo.db),before)
+})
+
+for(const [name,sql] of [
+  ['second line',`CREATE TRIGGER reject_write BEFORE INSERT ON sale_items WHEN NEW.original_item_id=2
+    BEGIN SELECT RAISE(ABORT,'forced'); END`],
+  ['unexpected stock change',`CREATE TRIGGER reject_write AFTER INSERT ON sale_items BEGIN
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(1,1,'adjustment',1,'unexpected'); END`],
+  ['deferred commit failure',`CREATE TABLE probe(n INTEGER REFERENCES sales(id) DEFERRABLE INITIALLY DEFERRED);
+    CREATE TRIGGER reject_write AFTER INSERT ON sale_items BEGIN INSERT INTO probe VALUES(-1); END`]
+]) test('rollback and clean retry after '+name,t=>{
+  const repo=shop(t)
+  const req=proposal(repo)
+  const before=snapshot(repo.db)
+  repo.db.exec(sql)
+  fail(repo.postReturn(req),'FAILED')
+  assert.equal(repo.db.isTransaction,false)
+  assert.deepEqual(snapshot(repo.db),before)
+  repo.db.exec('DROP TRIGGER reject_write')
+  ok(repo.postReturn(req))
+  assert.deepEqual(inventory(repo.db),[1500,2])
+})
+
+test('return writer never ends a caller transaction',t=>{
+  const repo=shop(t)
+  const req=proposal(repo)
+  repo.db.exec('BEGIN IMMEDIATE')
+  fail(repo.postReturn(req),'BUSY')
+  assert.equal(repo.db.isTransaction,true)
+  repo.db.exec('ROLLBACK')
+})
