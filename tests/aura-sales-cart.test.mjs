@@ -586,3 +586,125 @@ test('partial split requires Pro management and an active customer',t=>{
     assert.equal(db.prepare('SELECT balance_minor FROM sale_balances').get().balance_minor,60)
   }
 })
+
+import { createCustomerReads } from '../src/main/database/customerReads.ts'
+const onAccount=(payments=[])=>paymentOrder(payments,{customerId:1})
+const account=db=>ok(createCustomerReads(db).getCustomerBalance(1))
+
+for(const role of ['admin','manager']) test('Pro '+role+' can post full credit and accumulate only the unpaid remainder',t=>{
+  const {db,s,state}=fixture(t,'pro')
+  state.user.role=role
+  const first=ok(s.postSale(onAccount()))
+  assert.equal(first.balanceMinor,100)
+  assert.equal(first.paidMinor,0)
+  assert.deepEqual(paymentRows(db),[])
+  const second=ok(s.postSale(onAccount([card(20),tender(15)])))
+  assert.equal(second.balanceMinor,65)
+  assert.equal(second.changeMinor,0)
+  assert.equal('owedMinor' in second,false)
+  assert.deepEqual(account(db),{customerId:1,owedMinor:165,refundDueMinor:0,balanceMinor:165})
+  assert.equal(balance(db,1),1)
+  state.user.role='cashier'
+  ok(s.postSale(onAccount([tender(150)])))
+  assert.equal(account(db).owedMinor,165)
+})
+
+test('credit requires authorized edition, identified active customer and trusted amounts',t=>{
+  for(const edition of ['standard','pro']){
+    const {db,s,state,features}=fixture(t,edition)
+    fail(s.postSale(onAccount()),'FORBIDDEN')
+    state.user.role='admin'
+    fail(s.postSale({...onAccount(),balanceMinor:0}),'INVALID_INPUT')
+    fail(s.postSale({...onAccount(),customerId:0}),'INVALID_INPUT')
+    fail(s.postSale({...onAccount(),customerId:777}),'NOT_FOUND')
+    fail(s.postSale(paymentOrder([])),edition==='pro'?'CUSTOMER_REQUIRED':'FORBIDDEN')
+    features.creditSales=false
+    fail(s.postSale(onAccount()),'FORBIDDEN')
+    assert.equal(nextNumber(db),undefined)
+    assert.equal(account(db).owedMinor,0)
+    assert.equal(balance(db,1),3)
+  }
+})
+
+test('pending refund is preserved even when new credit makes net balance zero',t=>{
+  const {db,s,state}=fixture(t,'pro')
+  state.user.role='manager'
+  ok(s.postSale(onAccount([card(100)])))
+  db.exec(`INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled)
+    VALUES(1,1,'customer_return',1);
+    INSERT INTO sale_items(sale_id,variant_id,movement_id,original_item_id,sku,item_name,unit_code,
+      quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor,discount_minor)
+    SELECT sale_id,variant_id,last_insert_rowid(),id,sku,item_name,unit_code,
+      quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor,discount_minor FROM sale_items WHERE id=1`)
+  assert.equal(account(db).refundDueMinor,100)
+  ok(s.postSale(onAccount()))
+  assert.deepEqual(account(db),{customerId:1,owedMinor:100,refundDueMinor:100,balanceMinor:0})
+  assert.throws(()=>db.exec('UPDATE customers SET is_active=0 WHERE id=1'))
+})
+
+test('revocation between credit approval and commit rolls back all writes',t=>{
+  const {db,state,permissions,features}=fixture(t,'pro')
+  state.user.role='manager'
+  let checks=0
+  const s=createSalesCartService(db,{...permissions,requireCheckout(...args){
+    if(++checks===2) features.creditSales=false
+    return permissions.requireCheckout(...args)
+  }})
+  fail(s.postSale(onAccount([card(50)])),'FORBIDDEN')
+  assert.equal(checks,2)
+  assert.equal(balance(db,1),3)
+  assert.equal(nextNumber(db),undefined)
+  assert.deepEqual(paymentRows(db),[])
+  assert.equal(account(db).owedMinor,0)
+})
+
+test('an unexpected receipt on a prior invoice aborts the whole credit transaction',t=>{
+  const {db,s,state}=fixture(t,'pro')
+  state.user.role='admin'
+  ok(s.postSale(onAccount()))
+  db.exec(`CREATE TRIGGER prior_payment AFTER INSERT ON sales BEGIN
+    INSERT INTO payments(sale_id,user_id,direction,method,amount_minor) VALUES(1,1,'receipt','cash',10);
+    END`)
+  fail(s.postSale(onAccount([card(30)])),'FAILED')
+  assert.equal(account(db).owedMinor,100)
+  assert.equal(nextNumber(db),'2')
+  assert.equal(balance(db,1),2)
+  assert.deepEqual(paymentRows(db),[])
+})
+
+test('unsafe accumulated debt fails before any deductions',t=>{
+  const {db,s,state}=fixture(t,'pro')
+  state.user.role='manager'
+  db.exec(`INSERT INTO sales(invoice_no,user_id,customer_id,customer_name) VALUES('OLD',1,1,'Ali');
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled) VALUES(1,1,'sale',-1);
+    INSERT INTO sale_items(sale_id,variant_id,movement_id,sku,item_name,unit_code,
+      quantity_scaled,unit_price_minor,unit_cost_minor,gross_minor,discount_minor)
+    VALUES(1,1,last_insert_rowid(),'RG-A','Ring','pcs',1,9007199254740991,30,9007199254740991,0)`)
+  fail(s.postSale(onAccount()),'AMOUNT_OVERFLOW')
+  assert.equal(account(db).owedMinor,Number.MAX_SAFE_INTEGER)
+  assert.equal(balance(db,1),2)
+  assert.equal(nextNumber(db),undefined)
+})
+
+test('two checkout connections serialize credit and retain both outstanding amounts',t=>{
+  const {db,state,permissions}=fixture(t,'pro')
+  state.user.role='manager'
+  const dir=mkdtempSync(join(tmpdir(),'aura-credit-'))
+  const path=join(dir,'credit.db')
+  db.prepare('VACUUM INTO ?').run(path)
+  const a=new DatabaseSync(path),b=new DatabaseSync(path)
+  t.after(()=>{a.close();b.close();rmSync(dir,{recursive:true,force:true})})
+  for(const c of [a,b]) c.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON')
+  const second=createSalesCartService(b,permissions)
+  let racing
+  const first=createSalesCartService(a,{...permissions,requireCheckout(...args){
+    if(!racing) racing=second.postSale(onAccount([card(30)]))
+    return permissions.requireCheckout(...args)
+  }})
+  ok(first.postSale(onAccount()))
+  fail(racing,'BUSY')
+  ok(second.postSale(onAccount([card(30)])))
+  assert.equal(account(a).owedMinor,170)
+  assert.equal(account(b).balanceMinor,170)
+  assert.equal(balance(b,1),1)
+})

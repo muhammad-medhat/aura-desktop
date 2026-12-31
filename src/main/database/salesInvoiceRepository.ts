@@ -49,7 +49,7 @@ function allocate(db: DatabaseSync) {
 
 export function createSalesInvoice(
   db: DatabaseSync, permissions: PermissionService, cart: SaleCart,
-  expectedTotalMinor: number, settle: Settle
+  expectedTotalMinor: number, settle: Settle, expectedBalanceMinor = 0
 ): SaleResult<Invoice> {
   return withCheckoutStock<Invoice>(db,permissions,cart,expectedTotalMinor,({actorId,quote,movementIds})=>{
     const number = allocate(db)
@@ -83,5 +83,5 @@ export function createSalesInvoice(
       return {ok:false,code:'FAILED'}
     }
     return {ok:true,data:invoice}
-  })
+  },expectedBalanceMinor)
 }

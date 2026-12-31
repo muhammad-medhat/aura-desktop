@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { PermissionService } from '../services/permissionService'
 import type { SaleCart, SaleQuote, SaleResult } from '../../shared/sales'
+import { createCustomerReads } from './customerReads.ts'
 import { createSalesCartRepository } from './salesCartRepository.ts'
 
 // Trusted synchronous invoice writer only. Never expose this callback through IPC.
@@ -14,7 +15,7 @@ type Writer<T extends { saleId: number }> = (checkout: LockedCheckout) => SaleRe
 
 export function withCheckoutStock<T extends { saleId: number }>(
   db: DatabaseSync, permissions: PermissionService, cart: SaleCart,
-  expectedTotalMinor: number, writeInvoice: Writer<T>
+  expectedTotalMinor: number, writeInvoice: Writer<T>, expectedBalanceMinor = 0
 ): SaleResult<T> {
   try {
     const actor = permissions.requirePermission('sales.create')
@@ -44,6 +45,18 @@ export function withCheckoutStock<T extends { saleId: number }>(
         return {ok:false,code:'FORBIDDEN'}
       }
       if (quote.totalMinor !== expectedTotalMinor) return {ok:false,code:'TOTAL_CHANGED'}
+      // Only the trusted payment planner supplies this amount. Default to a fully paid sale.
+      if (!Number.isSafeInteger(expectedBalanceMinor) || expectedBalanceMinor < 0 ||
+          expectedBalanceMinor > quote.totalMinor) return {ok:false,code:'INVALID_PAYMENT'}
+      if (permissions.requireCheckout(expectedBalanceMinor,quote.customerId) !== actor) {
+        return {ok:false,code:'FORBIDDEN'}
+      }
+      const customers = createCustomerReads(db)
+      const before = quote.customerId === null ? null : customers.getCustomerBalance(quote.customerId)
+      if (before && !before.ok) return {ok:false,code:before.code === 'BUSY' ? 'BUSY' : 'FAILED'}
+      if (before && !Number.isSafeInteger(before.data.owedMinor + expectedBalanceMinor)) {
+        return {ok:false,code:'AMOUNT_OVERFLOW'}
+      }
       const last = db.prepare('SELECT coalesce(max(id),0) AS id FROM sales').get()?.id
       if (typeof last !== 'number') return {ok:false,code:'FAILED'}
       const deduct = db.prepare(`INSERT INTO stock_movements
@@ -71,6 +84,19 @@ export function withCheckoutStock<T extends { saleId: number }>(
       if (!sale || sale.user_id !== actor.id || sale.customer_id !== quote.customerId ||
           sale.net_minor !== quote.totalMinor || typeof sale.balance_minor !== 'number' ||
           !Number.isSafeInteger(sale.balance_minor) || sale.balance_minor < 0) return {ok:false,code:'FAILED'}
+      if (sale.balance_minor !== expectedBalanceMinor) return {ok:false,code:'FAILED'}
+      // Debt is derived from invoices. A pending refund must never fund a new purchase.
+      if (before) {
+        const prior = before.data
+        const after = customers.getCustomerBalance(prior.customerId)
+        if (!after.ok) return {ok:false,code:after.code === 'BUSY' ? 'BUSY' : 'FAILED'}
+        if (after.data.owedMinor !== prior.owedMinor + sale.balance_minor ||
+            after.data.refundDueMinor !== prior.refundDueMinor ||
+            after.data.balanceMinor !== prior.balanceMinor + sale.balance_minor ||
+            !db.prepare('SELECT 1 FROM customers WHERE id=? AND is_active=1').get(prior.customerId)) {
+          return {ok:false,code:'FAILED'}
+        }
+      }
       const linked = db.prepare(`SELECT movement_id,variant_id,quantity_scaled,unit_price_minor,
         discount_minor,gross_minor,
         (SELECT sum(m.quantity_change_scaled) FROM stock_movements m
@@ -98,7 +124,7 @@ export function withCheckoutStock<T extends { saleId: number }>(
   } catch (e) {
     if (e instanceof Error && 'errcode' in e && typeof e.errcode === 'number' &&
         [5,6].includes(e.errcode & 255)) return {ok:false,code:'BUSY'}
-    if (e instanceof Error && e.message === 'FORBIDDEN') return {ok:false,code:'FORBIDDEN'}
+    if (e instanceof Error && (e.message === 'FORBIDDEN' || e.message === 'FEATURE_UNAVAILABLE')) return {ok:false,code:'FORBIDDEN'}
     if (e instanceof Error && e.message === 'CUSTOMER_REQUIRED') return {ok:false,code:'CUSTOMER_REQUIRED'}
     return {ok:false,code:'FAILED'}
   }

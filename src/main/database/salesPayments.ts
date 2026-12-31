@@ -98,7 +98,7 @@ export function postSale(db: DatabaseSync, permissions: PermissionService,
               row.method !== receipts[i].method || row.amount_minor !== receipts[i].amountMinor ||
               row.reference !== receipts[i].reference)) return {ok:false,code:'FAILED'}
         return {ok:true,data:{paidMinor}}
-      })
+      },balanceMinor)
     if (!result.ok) return result
     return {ok:true,data:{...result.data,paidMinor,balanceMinor,changeMinor}}
   } catch {

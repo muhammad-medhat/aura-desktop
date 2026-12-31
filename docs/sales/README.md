@@ -1,6 +1,40 @@
-# Aura POS 6.7.6 | Checkout payments
+# Aura POS 6.7.7 | Credit checkout
 
-Apply the four files over 6.7.5. Schema 17 stays unchanged.
+Apply the five files over 6.7.6. Schema 17 stays unchanged.
+
+## Sell on account
+
+Use the main-process cart service with an active customer's ID. For a
+quoted total of 10000 minor units, this records 3500 in cash and adds
+6500 to the customer's outstanding debt.
+
+```ts
+const result = service.postSale({
+  ...cart,
+  customerId: selectedCustomer.id,
+  expectedTotalMinor: 10000,
+  payments: [{ method: 'cash', tenderedMinor: 3500 }]
+})
+```
+
+Use an empty payments array for full credit. The unpaid remainder of a
+positive invoice automatically requests credit. Confirm the intended amount
+with the operator before submitting. A fully discounted invoice requires
+no credit permission. No customer is mandatory for a fully paid walk-in.
+
+Only Pro administrators and managers with sales.credit may leave a
+balance. The payment planner supplies the expected balance internally.
+Clients cannot set debt, authorization or employee fields. Under the write
+lock, checkout checks the session and the repriced total before deducting
+stock. It verifies credit permission again using the stored invoice balance
+before commit. An unexpected balance, unsafe accumulated debt or revoked
+permission aborts the transaction.
+
+Use the authorized customer service for the full account summary.
+The checkout response exposes only the current invoice balance. The
+customer's owed amount must rise by exactly that amount while pending
+refunds remain unchanged. Later collections against older invoices are
+separate from payments made at checkout.
 
 ## Record confirmed payments
 
@@ -300,4 +334,4 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next verify credit sales and customer balances across the full checkout flow.
+Next complete end-to-end checkout integration and regression testing.
