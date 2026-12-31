@@ -1,6 +1,30 @@
-# Aura POS 6.7.4 | Checkout stock protection
+# Aura POS 6.7.5 | Sales invoices
 
-Apply the six files over 6.7.3 at the project root. Schema 17 is unchanged.
+Apply these three files over 6.7.4. Schema 17 stays unchanged.
+
+## Create an invoice
+
+Use `createSalesInvoice(db, permissions, cart, expectedTotalMinor, settle)`
+from salesInvoiceRepository.ts within the main process. The stock guard owns
+the transaction. Pass a trusted synchronous settlement function that writes
+receipts on the same connection using the supplied invoice and actor ID.
+Return a SaleResult containing paidMinor, the amount applied after change.
+Never pass this callback through IPC. Production payment handling follows
+in the next step. The tests provide a cash fixture.
+
+The writer saves the customer name and employee ID on the header. Each
+line captures the SKU, product label, unit, quantity, price, internal cost,
+gross and allocated discount at checkout. The public result excludes cost.
+The guard validates the outstanding balance against the employee and edition
+before commit. A failed sale rolls back all writes including the counter.
+
+Defaults generate INV-000001. The first successful sale creates
+invoice.sales_next. Prefix and width changes preserve this counter. The
+start setting can raise the next number. The writer checks up to 1,000
+candidates under the SQLite write lock. Existing numbers are skipped using
+the unique index's NOCASE comparison. The sequence follows the stored
+counter and start value. When importing historical invoices, set the start
+above the last imported number to avoid filling earlier gaps.
 
 ## Refresh stock
 
@@ -26,10 +50,6 @@ checks invoice links, totals, remaining stock and authorization before commit.
 A failed write rolls back the whole sale. On BUSY refresh after the other
 writer finishes. On INSUFFICIENT_STOCK revise the cart. A successful quote
 never guarantees later availability.
-
-The tests supply a cash writer. Production invoice numbering, payments,
-postSale and renderer wiring remain later steps. The posting design below
-describes the full target workflow.
 
 ## Quote a cart
 
@@ -214,7 +234,7 @@ necessary. customer_balances already derives debt from posted invoices.
 2. Recheck active customer and product dependencies under lock. Validate
    the entire cart and payment plan before inserting the first row.
 3. Read invoice.sales_prefix, invoice.number_width and invoice.start_number.
-   Proposed sequence storage is the new settings key invoice.sales_next,
+   The counter uses the settings key invoice.sales_next,
    initialized lazily on first successful posting. Validate decimal strings
    strictly, positive safe start and next values, width 1–16, nonblank
    trimmed prefix without controls. Use max(start,next) and pad without truncation.
@@ -223,7 +243,7 @@ necessary. customer_balances already derives debt from posted invoices.
    Keep the sequence across prefix changes. Advance it inside the same
    transaction. The unique invoice constraint remains authoritative.
 4. The stock guard creates one sale movement per line. Inside its writer,
-   insert the sales header with employee and customer snapshots and link
+   insert the sales header with employee ID and customer name and link
    each movement ID to exactly one sale_items row. Store authoritative unit cost internally. Never update
    the inventory view directly. Migrations 005, 006, 013 and 017 enforce stock,
    movement linkage, snapshots and active customer restrictions.
@@ -251,4 +271,4 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next implement invoice numbering and creation.
+Next implement payment validation and settlement.

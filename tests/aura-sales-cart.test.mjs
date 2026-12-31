@@ -366,3 +366,115 @@ test('unexpected second deduction during invoice creation fails the final balanc
   assert.equal(balance(db,1),3)
   assert.equal(db.prepare('SELECT count(*) n FROM sales').get().n,0)
 })
+
+import { createSalesInvoice } from '../src/main/database/salesInvoiceRepository.ts'
+
+function cash(db){
+  return ({saleId,totalMinor},actor)=>{
+    if(totalMinor) db.prepare("INSERT INTO payments(sale_id,user_id,direction,method,amount_minor) VALUES(?,?,'receipt','cash',?)")
+      .run(saleId,actor,totalMinor)
+    return {ok:true,data:{paidMinor:totalMinor}}
+  }
+}
+function setting(db,key,value){
+  db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run('invoice.'+key,value)
+}
+const nextNumber=db=>db.prepare("SELECT value FROM settings WHERE key='invoice.sales_next'").get()?.value
+
+test('numbering skips case-insensitive collisions and keeps the sequence across formats',t=>{
+  const {db,permissions}=fixture(t)
+  db.exec("INSERT INTO sales(invoice_no,user_id) VALUES('inv-000001',1)")
+  const post=()=>ok(createSalesInvoice(db,permissions,cart,100,cash(db)))
+  assert.equal(post().invoiceNo,'INV-000002')
+  setting(db,'sales_prefix','بيع-')
+  setting(db,'number_width','1')
+  setting(db,'start_number','99')
+  assert.equal(post().invoiceNo,'بيع-99')
+  setting(db,'start_number','1')
+  assert.equal(post().invoiceNo,'بيع-100')
+  assert.equal(nextNumber(db),'101')
+})
+
+test('historical customer and fractional product snapshots survive catalog changes',t=>{
+  const {db,permissions,state}=fixture(t)
+  state.user.role='manager'
+  const order={...mixed,customerId:1,discountMinor:35}
+  const receipt=ok(createSalesInvoice(db,permissions,order,315,cash(db)))
+  assert.equal(receipt.invoiceNo,'INV-000001')
+  assert.equal(JSON.stringify(receipt).toLowerCase().includes('cost'),false)
+  db.exec(`UPDATE customers SET name='Changed' WHERE id=1;
+    UPDATE products SET name_en='New cord' WHERE id=2;
+    UPDATE product_variants SET sku='NEW',price_minor=600,cost_minor=300 WHERE id=3`)
+  const r=db.prepare(`SELECT customer_name,user_id,sku,item_name,unit_code,quantity_scaled,
+    unit_price_minor,unit_cost_minor,discount_minor,total_minor FROM sales s
+    JOIN sale_items i ON i.sale_id=s.id WHERE s.id=? AND variant_id=3`).get(receipt.saleId)
+  assert.deepEqual({...r},{customer_name:'Ali',user_id:1,sku:'CORD',item_name:'Cord',unit_code:'m',
+    quantity_scaled:1250,unit_price_minor:200,unit_cost_minor:90,discount_minor:25,total_minor:225})
+})
+
+test('missing, malformed and overflowing settings fail without consuming stock',t=>{
+  const {db,permissions}=fixture(t)
+  for(const [key,value] of [['sales_prefix',' '],['sales_prefix',' INV'],['sales_prefix','A\0B'],
+    ['number_width','0'],['number_width','17'],['start_number','2e1'],['start_number','1.5'],
+    ['sales_next','-1'],['sales_next','9007199254740991'],['sales_next','9007199254740992']]){
+    setting(db,key,value)
+    fail(createSalesInvoice(db,permissions,cart,100,cash(db)),'INVALID_INVOICE_SETTINGS')
+    db.prepare('DELETE FROM settings WHERE key=?').run('invoice.'+key)
+    if(key!=='sales_next') setting(db,key,({sales_prefix:'INV-',number_width:'6',start_number:'1'})[key])
+  }
+  db.exec("DELETE FROM settings WHERE key='invoice.number_width'")
+  fail(createSalesInvoice(db,permissions,cart,100,cash(db)),'INVALID_INVOICE_SETTINGS')
+  assert.equal(balance(db,1),3)
+  assert.equal(nextNumber(db),undefined)
+})
+
+test('line and settlement failures roll back numbers, movements, invoices and receipts',t=>{
+  const {db,permissions}=fixture(t)
+  const post=fn=>createSalesInvoice(db,permissions,mixed,350,fn)
+  db.exec("CREATE TRIGGER reject_second BEFORE INSERT ON sale_items WHEN NEW.variant_id=3 BEGIN SELECT RAISE(ABORT,'fail'); END")
+  fail(post(cash(db)),'FAILED')
+  db.exec('DROP TRIGGER reject_second')
+  fail(post((...args)=>{cash(db)(...args);return {ok:false,code:'INVALID_PAYMENT'}}),'INVALID_PAYMENT')
+  fail(post(()=>({ok:true,data:{paidMinor:350}})),'FAILED')
+  assert.equal(nextNumber(db),undefined)
+  assert.equal(balance(db,1),3)
+  assert.equal(balance(db,3),1250)
+  for(const table of ['sales','sale_items','payments']) assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0)
+  assert.equal(ok(post(cash(db))).invoiceNo,'INV-000001')
+})
+
+test('concurrent invoice writers serialize allocation and retry with the next number',t=>{
+  const {db,permissions}=fixture(t)
+  const dir=mkdtempSync(join(tmpdir(),'aura-invoice-'))
+  const path=join(dir,'sales.db')
+  db.prepare('VACUUM INTO ?').run(path)
+  const a=new DatabaseSync(path),b=new DatabaseSync(path)
+  t.after(()=>{a.close();b.close();rmSync(dir,{recursive:true,force:true})})
+  for(const c of [a,b]) c.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON')
+  const second=()=>createSalesInvoice(b,permissions,cart,100,cash(b))
+  let racing
+  const first=ok(createSalesInvoice(a,permissions,cart,100,(...args)=>{
+    racing=second()
+    return cash(a)(...args)
+  }))
+  fail(racing,'BUSY')
+  assert.equal(first.invoiceNo,'INV-000001')
+  assert.equal(ok(second()).invoiceNo,'INV-000002')
+  assert.equal(balance(b,1),1)
+})
+
+test('a full collision window fails closed and a rejected settlement keeps the existing counter',t=>{
+  const {db,permissions}=fixture(t)
+  db.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+    INSERT INTO sales(invoice_no,user_id) SELECT printf('INV-%06d',n),1 FROM seq`)
+  const post=fn=>createSalesInvoice(db,permissions,cart,100,fn)
+  fail(post(cash(db)),'INVALID_INVOICE_SETTINGS')
+  assert.equal(nextNumber(db),undefined)
+  setting(db,'sales_next','1001')
+  fail(post(()=>({ok:false,code:'INVALID_PAYMENT'})),'INVALID_PAYMENT')
+  assert.equal(nextNumber(db),'1001')
+  assert.equal(ok(post(cash(db))).invoiceNo,'INV-001001')
+  assert.equal(nextNumber(db),'1002')
+  assert.equal(balance(db,1),2)
+})
