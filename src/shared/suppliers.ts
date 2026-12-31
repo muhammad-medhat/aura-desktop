@@ -11,7 +11,9 @@ export interface Supplier extends SupplierValues {
   active: boolean
   createdAt: string
 }
-export type SaveSupplierInput = { mode:'create'; values:SupplierValues }
+export type SaveSupplierInput =
+  | { mode:'create'; values:SupplierValues }
+  | { mode:'edit'; expected:Supplier; values:SupplierValues }
 export type SupplierError = OperationError | 'INVALID_PHONE' | 'DUPLICATE_PHONE'
 export type SupplierResult<T> = OperationResult<T,SupplierError>
 

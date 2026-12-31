@@ -24,6 +24,15 @@ function clean(raw: unknown, max: number): string | null | undefined {
   return text
 }
 
+function validSnapshot(value: Supplier): boolean {
+  return exact(value,['id','name','phone','address','notes','active','createdAt']) &&
+    Number.isSafeInteger(value.id) && value.id > 0 && typeof value.active === 'boolean' &&
+    typeof value.createdAt === 'string' && !!clean(value.createdAt,64) &&
+    !!clean(value.name,150) && clean(value.address,300)!==undefined &&
+    clean(value.notes,1000)!==undefined && value.phone!==undefined &&
+    normalizeSupplierPhone(value.phone)===value.phone
+}
+
 // Read-only preflight. Existing profile text is never silently rewritten.
 export function inspectSupplierProfiles(db:DatabaseSync):number[] {
   const invalidProfileIds:number[] = []
@@ -47,8 +56,11 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
         (actor.role !== 'admin' && actor.role !== 'manager')) return {ok:false,code:'FORBIDDEN'}
     const {id,role} = actor
     try {
-      if (arguments.length !== 1 || !exact(input,['mode','values']) || input.mode !== 'create' ||
+      if (arguments.length !== 1 ||
+          !((exact(input,['mode','values']) && input.mode==='create') ||
+            (exact(input,['mode','expected','values']) && input.mode==='edit' && validSnapshot(input.expected))) ||
           !exact(input.values,['name','phone','address','notes'])) return {ok:false,code:'INVALID_INPUT'}
+      const expected = input.mode==='edit' ? input.expected : null
       const name = clean(input.values.name,150)
       const address = clean(input.values.address,300)
       const notes = clean(input.values.notes,1000)
@@ -64,17 +76,32 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
           db.isTransaction && !!staff.get(id,role)
         if (!authorized()) return {ok:false,code:'FORBIDDEN'}
         if (Number(db.prepare('PRAGMA user_version').get()?.user_version)<18) return {ok:false,code:'FAILED'}
-        if (phone !== null && db.prepare('SELECT 1 FROM suppliers WHERE phone=?').get(phone)) {
-          return {ok:false,code:'DUPLICATE_PHONE'}
+        // The write lock keeps the snapshot check and the update indivisible.
+        if (expected) {
+          const current = db.prepare('SELECT * FROM suppliers WHERE id=?').get(expected.id)
+          if (!current) return {ok:false,code:'NOT_FOUND'}
+          if (current.name!==expected.name || current.phone!==expected.phone ||
+              current.address!==expected.address || current.notes!==expected.notes ||
+              current.is_active!==Number(expected.active) || current.created_at!==expected.createdAt) {
+            return {ok:false,code:'STALE_RECORD'}
+          }
+          if (!expected.active) return {ok:false,code:'INACTIVE'}
         }
-        const inserted = db.prepare(`INSERT INTO suppliers(name,phone,address,notes)
-          VALUES(?,?,?,?)`).run(name,phone,address,notes)
-        const supplierId = inserted.lastInsertRowid
-        if (inserted.changes!==1 || typeof supplierId!=='number' || !Number.isSafeInteger(supplierId) ||
+        if (phone !== null && db.prepare('SELECT 1 FROM suppliers WHERE phone=? AND id IS NOT ?')
+            .get(phone,expected?.id ?? null)) return {ok:false,code:'DUPLICATE_PHONE'}
+
+        const result = expected
+          ? db.prepare(`UPDATE suppliers SET name=?,phone=?,address=?,notes=?
+              WHERE id=? AND is_active=1`).run(name,phone,address,notes,expected.id)
+          : db.prepare(`INSERT INTO suppliers(name,phone,address,notes)
+              VALUES(?,?,?,?)`).run(name,phone,address,notes)
+        const supplierId = expected?.id ?? result.lastInsertRowid
+        if (result.changes!==1 || typeof supplierId!=='number' || !Number.isSafeInteger(supplierId) ||
             supplierId<1) return {ok:false,code:'FAILED'}
         const saved = db.prepare('SELECT * FROM suppliers WHERE id=?').get(supplierId)
         if (!saved || saved.name!==name || saved.phone!==phone || saved.address!==address ||
-            saved.notes!==notes || saved.is_active!==1 || typeof saved.created_at!=='string') {
+            saved.notes!==notes || saved.is_active!==1 || typeof saved.created_at!=='string' ||
+            (expected && saved.created_at!==expected.createdAt)) {
           return {ok:false,code:'FAILED'}
         }
         if (!authorized()) return {ok:false,code:'FORBIDDEN'}
