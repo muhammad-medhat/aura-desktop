@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
-import type { InvoiceKey, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
+import type { InvoiceKey, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
 
 class Invalid extends Error {
   readonly code: ReturnError
@@ -114,12 +114,94 @@ function reconstruct(db: DatabaseSync, saleId: number, invoiceNo: string, owner:
     eligible:lines.some(l=>l.eligible),refundDueMinor:Math.max(0,-balanceMinor)}
 }
 
+function exact(value: unknown, keys: string[]) {
+  check(value && typeof value === 'object' && !isProxy(value) && !Array.isArray(value),'INVALID_INPUT')
+  const proto = Object.getPrototypeOf(value)
+  check((proto === Object.prototype || proto === null) && Reflect.ownKeys(value).length === keys.length &&
+    keys.every(key=>{
+      const d = Object.getOwnPropertyDescriptor(value,key)
+      return d?.enumerable && 'value' in d
+    }),'INVALID_INPUT')
+}
+
+// Copy only plain data before calling the database or any authorization hooks under the lock.
+function copyRequest(input: ReturnRequest): ReturnRequest {
+  exact(input,['saleId','expected','selection'])
+  const {saleId,expected,selection} = input
+  exact(expected,['lastItemId','lastPaymentId'])
+  check(Number.isSafeInteger(saleId) && saleId>0 &&
+    Number.isSafeInteger(expected.lastItemId) && expected.lastItemId>0 &&
+    Number.isSafeInteger(expected.lastPaymentId) && expected.lastPaymentId>=0,'INVALID_INPUT')
+  check(selection && typeof selection==='object' && !isProxy(selection),'INVALID_INPUT')
+  const mode = Object.getOwnPropertyDescriptor(selection,'mode')?.value
+  exact(selection,mode==='full' ? ['mode'] : ['mode','lines'])
+  const base = {saleId,expected:{...expected}}
+  if (selection.mode==='full') return {...base,selection:{mode:'full'}}
+  check(selection.mode==='partial','INVALID_INPUT')
+  const rows = selection.lines
+  check(!isProxy(rows) && Array.isArray(rows) && Object.getPrototypeOf(rows)===Array.prototype &&
+    rows.length>0 && rows.length<=100 && Reflect.ownKeys(rows).length===rows.length+1,'INVALID_INPUT')
+  const lines: {originalItemId:number; quantityScaled:number}[] = []
+  const seen = new Set<number>()
+  for (let i=0; i<rows.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(rows,i)
+    check(d?.enumerable && 'value' in d,'INVALID_INPUT')
+    exact(d.value,['originalItemId','quantityScaled'])
+    const {originalItemId,quantityScaled} = d.value
+    check(Number.isSafeInteger(originalItemId) && originalItemId>0 && !seen.has(originalItemId),'INVALID_INPUT')
+    check(Number.isSafeInteger(quantityScaled) && quantityScaled>0,'INVALID_QUANTITY')
+    seen.add(originalItemId)
+    lines.push({originalItemId,quantityScaled})
+  }
+  return {...base,selection:{mode:'partial',lines}}
+}
+
+function calculate(invoice:ReturnInvoice,request:ReturnRequest): ReturnQuote {
+  const {expected,selection} = request
+  const {saleId,revision,balanceMinor,refundDueMinor} = invoice
+  check(request.saleId===saleId && expected.lastItemId===revision.lastItemId &&
+    expected.lastPaymentId===revision.lastPaymentId,'STALE_INVOICE')
+  const selected = selection.mode==='full'
+    ? invoice.lines.filter(l=>l.eligible).map(l=>({originalItemId:l.originalItemId,quantityScaled:l.remainingScaled}))
+    : selection.lines
+  check(selected.length>0,'NOT_RETURNABLE')
+  const originals = new Map(invoice.lines.map(l=>[l.originalItemId,l]))
+  let returnMinor = 0
+  const lines = selected.map(({originalItemId,quantityScaled})=>{
+    const line = originals.get(originalItemId)
+    check(line?.eligible,'NOT_RETURNABLE')
+    check(quantityScaled<=line.remainingScaled,'INVALID_QUANTITY')
+    const sold = BigInt(line.soldScaled)
+    const cumulative = BigInt(line.returnedScaled + quantityScaled)
+    // Migration 006 rounds cumulative net and discount independently, then adds them.
+    const left = (original:number) =>
+      original - Number((BigInt(original)*cumulative + sold/2n)/sold)
+    const remainingNetMinor = left(line.originalNetMinor)
+    const remainingDiscountMinor = left(line.originalDiscountMinor)
+    const totalMinor = integer(line.remainingNetMinor-remainingNetMinor)
+    const discountMinor = integer(line.remainingDiscountMinor-remainingDiscountMinor)
+    const grossMinor = integer(totalMinor+discountMinor)
+    returnMinor = integer(returnMinor+totalMinor)
+    return {originalItemId,quantityScaled,grossMinor,discountMinor,totalMinor,
+      remainingScaled:line.remainingScaled-quantityScaled,remainingNetMinor,remainingDiscountMinor}
+  })
+  const debt = Math.max(0,balanceMinor)
+  const debtReductionMinor = Math.min(returnMinor,debt)
+  const newRefundDueMinor = returnMinor-debtReductionMinor
+  const refundableMinor = integer(refundDueMinor+newRefundDueMinor)
+  check(refundableMinor<=invoice.paidMinor && returnMinor<=invoice.netMinor)
+  return {saleId,revision,lines,returnMinor,remainingNetMinor:invoice.netMinor-returnMinor,
+    remainingDebtMinor:debt-debtReductionMinor,debtReductionMinor,previousRefundDueMinor:refundDueMinor,
+    newRefundDueMinor,refundableMinor}
+}
+
 export function createReturnsRepository(db:DatabaseSync,permissions:PermissionService) {
-  function getInvoice(key:InvoiceKey):ReturnResult<ReturnInvoice> {
+  function read<T>(count:number, prepare:()=>{key:InvoiceKey; project:(invoice:ReturnInvoice)=>T}):ReturnResult<T> {
     try {
       const actor = permissions.requirePermission('sales.return')
       check(actor && Number.isSafeInteger(actor.id) && actor.id>0,'FORBIDDEN')
-      check(arguments.length === 1,'INVALID_INPUT')
+      check(count === 1,'INVALID_INPUT')
+      const {key,project} = prepare()
       const query = lookup(key)
       check(!db.isTransaction,'BUSY')
       db.exec('BEGIN')
@@ -132,7 +214,8 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
         check(header.nul === 0)
         const customerId = header.customer_id === null ? null : integer(header.customer_id,1)
         if (customerId !== null) check(db.prepare('SELECT 1 FROM customers WHERE id=?').get(customerId))
-        const data = reconstruct(db,integer(header.id,1),label(header.invoice_no),owner,customerId)
+        const invoice = reconstruct(db,integer(header.id,1),label(header.invoice_no),owner,customerId)
+        const data = project(invoice)
         db.exec('COMMIT')
         check(permissions.requirePermission('sales.return') === actor &&
           permissions.requireInvoice(owner) === actor,'FORBIDDEN')
@@ -151,5 +234,14 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
       return {ok:false,code:'FAILED'}
     }
   }
-  return Object.freeze({getInvoice})
+  function getInvoice(key:InvoiceKey):ReturnResult<ReturnInvoice> {
+    return read<ReturnInvoice>(arguments.length,()=>({key,project:invoice=>invoice}))
+  }
+  function quoteReturn(input:ReturnRequest):ReturnResult<ReturnQuote> {
+    return read<ReturnQuote>(arguments.length,()=>{
+      const request = copyRequest(input)
+      return {key:{saleId:request.saleId},project:invoice=>calculate(invoice,request)}
+    })
+  }
+  return Object.freeze({getInvoice,quoteReturn})
 }

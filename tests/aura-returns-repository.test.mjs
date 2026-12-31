@@ -209,3 +209,129 @@ test('one snapshot per lookup even when a second connection commits between head
     assert.deepEqual([next.lines[0].returnedScaled,next.netMinor,next.revision.lastItemId],[250,125,3])
   } finally {reader.close()}
 })
+
+function quote(repo,selection=full,saleId=1){
+  const expected=ok(repo.getInvoice({saleId})).revision
+  return ok(repo.quoteReturn({saleId,expected,selection}))
+}
+
+test('full quote is read-only and separates existing entitlement from new credit',t=>{
+  const repo=shop(t)
+  repo.post(partial(1,250),25,25,[refund(5)])
+  const before=snapshot(repo.db)
+  const q=quote(repo)
+  assert.deepEqual(q.lines.map(l=>[l.originalItemId,l.quantityScaled,l.totalMinor,l.remainingScaled]),
+    [[1,250,25,0],[2,1,100,0]])
+  assert.deepEqual([q.returnMinor,q.previousRefundDueMinor,q.newRefundDueMinor,q.refundableMinor,
+    q.debtReductionMinor,q.remainingDebtMinor,q.remainingNetMinor],[125,20,125,145,0,0,0])
+  assert.deepEqual(snapshot(repo.db),before)
+  assert.equal(repo.db.isTransaction,false)
+})
+
+test('several fractional quotes agree with SQLite and exhaust the exact original discount and net',t=>{
+  const repo=shop(t)
+  let net=0,discount=0,qty=0
+  for(const n of [1,4,19,225,1,17,233]){
+    const selection=partial(1,n)
+    const q=quote(repo,selection)
+    const l=q.lines[0]
+    qty+=n
+    discount+=l.discountMinor
+    net+=l.totalMinor
+    assert.equal(l.remainingScaled,500-qty)
+    assert.equal(l.remainingNetMinor,50-net)
+    assert.equal(l.remainingDiscountMinor,1-discount)
+    repo.post(selection,q.returnMinor,q.refundableMinor)
+    const actual=repo.db.prepare('SELECT gross_minor,discount_minor,total_minor FROM sale_items ORDER BY id DESC LIMIT 1').get()
+    assert.deepEqual(Object.values(actual),[l.grossMinor,l.discountMinor,l.totalMinor])
+  }
+  assert.deepEqual([qty,net,discount],[500,50,1])
+  assert.equal(quote(repo).returnMinor,100)
+})
+
+test('use the original invoice-wide discount share, even after a catalog price change',t=>{
+  const repo=shop(t)
+  const sales=createSalesCartService(repo.db,repo.permissions)
+  const sale=ok(sales.postSale({lines:[cord,ring],customerId:null,discountMinor:30,
+    expectedTotalMinor:121,payments:[cash(121)]}))
+  repo.db.exec("UPDATE product_variants SET price_minor=9900 WHERE id=1")
+  const q=quote(repo,partial(3,250),sale.saleId)
+  assert.equal(sale.lines[0].discountMinor,10)
+  assert.deepEqual([q.returnMinor,q.lines[0].discountMinor,q.lines[0].grossMinor,
+    q.lines[0].remainingNetMinor,q.remainingNetMinor],[21,5,26,20,100])
+})
+
+for(const [paid,debtReduction,refundDue,remainingDebt] of [
+  [0,100,0,50],[50,100,0,0],[80,70,30,0],[150,0,100,0]
+]) test('debt-first allocation when paid amount is '+paid,t=>{
+  const repo=shop(t,paid)
+  const q=quote(repo,partial(2,1))
+  assert.deepEqual([q.debtReductionMinor,q.newRefundDueMinor,q.remainingDebtMinor,q.remainingNetMinor],
+    [debtReduction,refundDue,remainingDebt,50])
+  assert.equal(q.returnMinor,q.debtReductionMinor+q.newRefundDueMinor)
+  assert.equal(q.refundableMinor,refundDue)
+})
+
+test('fully discounted stock is eligible without generating a cash refund',t=>{
+  const repo=shop(t,100,1,true)
+  const q=quote(repo,partial(1,500))
+  assert.deepEqual([q.returnMinor,q.refundableMinor,q.lines[0].discountMinor],[0,0,51])
+})
+
+test('new return and new refund each invalidate a previously captured revision',t=>{
+  const repo=shop(t)
+  const request={saleId:1,expected:ok(repo.getInvoice(key)).revision,selection:full}
+  repo.post(partial(1,100),10,10)
+  fail(repo.quoteReturn(request),'STALE_INVOICE')
+  request.expected=ok(repo.getInvoice(key)).revision
+  repo.post(undefined,undefined,10,[refund(5)])
+  fail(repo.quoteReturn(request),'STALE_INVOICE')
+  assert.equal(quote(repo).refundableMinor,145)
+})
+
+test('cannot quote foreign lines, return rows, exhausted stock, duplicates or excess quantities',t=>{
+  const repo=shop(t)
+  repo.sell()
+  repo.post(partial(1,500),50,50)
+  const run=selection=>repo.quoteReturn({saleId:1,selection,expected:ok(repo.getInvoice(key)).revision})
+  for(const id of [1,3,5,999]) fail(run(partial(id,1)),'NOT_RETURNABLE')
+  for(const n of [-1,0,2,1.2,NaN,Infinity,2**53,'1']) fail(run(partial(2,n)),'INVALID_QUANTITY')
+  fail(run({mode:'partial',lines:Array(2).fill(partial(2,1).lines[0])}),'INVALID_INPUT')
+  repo.post(full,100,150)
+  fail(run(full),'NOT_RETURNABLE')
+})
+
+test('reject untrusted fields and accessors before reading a quote',t=>{
+  const repo=shop(t)
+  const req={saleId:1,selection:full,expected:ok(repo.getInvoice(key)).revision}
+  let reads=0
+  const accessor={originalItemId:1,get quantityScaled(){reads++;return 1}}
+  for(const lines of [[],new Array(1),Array(101).fill(accessor),[accessor],[new Proxy(accessor,{})],
+    [{originalItemId:1,quantityScaled:1,totalMinor:900}]]){
+    fail(repo.quoteReturn({...req,selection:{mode:'partial',lines}}),'INVALID_INPUT')
+  }
+  for(const bad of [null,{...req,refunds:[]},{...req,expected:{lastItemId:1}},
+    {...req,selection:{mode:'full',lines:[]}},{...req,selection:new Proxy(full,{})},
+    {...req,get expected(){reads++;return req.expected}}]) fail(repo.quoteReturn(bad),'INVALID_INPUT')
+  fail(repo.quoteReturn(req,1),'INVALID_INPUT')
+  assert.equal(reads,0)
+})
+
+test('quote respects caller transactions, cashier restrictions and session replacement',t=>{
+  const repo=shop(t)
+  const req={saleId:1,expected:ok(repo.getInvoice(key)).revision,selection:full}
+  repo.db.exec('BEGIN')
+  fail(repo.quoteReturn(req),'BUSY')
+  assert.equal(repo.db.isTransaction,true)
+  repo.db.exec('ROLLBACK')
+  let calls=0
+  const guarded=createReturnsRepository(repo.db,{...repo.permissions,requirePermission(k){
+    const actor=repo.permissions.requirePermission(k)
+    return ++calls===2?{...actor}:actor
+  }})
+  fail(guarded.quoteReturn(req),'FORBIDDEN')
+  repo.state.user={id:2,role:'cashier'}
+  fail(repo.quoteReturn(req),'FORBIDDEN')
+  repo.state.status='locked'
+  fail(repo.quoteReturn(req),'FORBIDDEN')
+})

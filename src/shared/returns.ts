@@ -34,3 +34,33 @@ export interface ReturnInvoice {
   paidMinor:number
   balanceMinor:number
 }
+export type Selection = { mode:'full' } | {
+  mode:'partial'
+  lines:readonly { originalItemId:number; quantityScaled:number }[]
+}
+export interface ReturnRequest {
+  saleId:number
+  expected:Revision
+  selection:Selection
+}
+export interface ReturnQuote {
+  saleId:number
+  revision:Revision
+  lines:readonly {
+    originalItemId:number
+    quantityScaled:number
+    grossMinor:number
+    discountMinor:number
+    totalMinor:number
+    remainingScaled:number
+    remainingNetMinor:number
+    remainingDiscountMinor:number
+  }[]
+  returnMinor:number
+  remainingNetMinor:number
+  remainingDebtMinor:number
+  debtReductionMinor:number
+  previousRefundDueMinor:number
+  newRefundDueMinor:number // incremental entitlement only
+  refundableMinor:number // previous plus incremental
+}
