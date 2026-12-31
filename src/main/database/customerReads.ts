@@ -1,3 +1,4 @@
+import { nameKey, phoneFragment } from './contactSearch.ts'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { Page } from '../../shared/catalog'
@@ -9,18 +10,6 @@ type Row = Record<string, SQLOutputValue>
 const registered = new WeakSet<DatabaseSync>()
 const profile = 'id,name,phone,address,notes,is_active,created_at'
 const checkout = 'id,name,substr(phone,-4) AS last4'
-
-function nameKey(value: string): string {
-  return value.normalize('NFC').replace(/[ـ\u064b-\u0652]/gu, '')
-    .trim().replace(/\s+/gu, ' ').toLowerCase()
-}
-
-function phoneFragment(text: string): string {
-  const ascii = text.replace(/[٠-٩۰-۹]/g, d => String(d.charCodeAt(0) & 15))
-  if (!/^\+?[0-9]+(?:[ -][0-9]+)*$/.test(ascii)) return ''
-  const digits = ascii.replace(/[ -]/g, '')
-  return digits.replace(/^00(?=[1-9])/, '+')
-}
 
 function validFilter(input: CustomerFilter, limited: boolean): boolean {
   if (!input || typeof input !== 'object' || isProxy(input) || Array.isArray(input)) return false

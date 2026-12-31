@@ -1,3 +1,4 @@
+import { createSupplierReads } from './supplierReads.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
@@ -93,5 +94,5 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
       return {ok:false,code:'FAILED'}
     }
   }
-  return Object.freeze({saveSupplier})
+  return Object.freeze({saveSupplier,...createSupplierReads(db,permissions)})
 }

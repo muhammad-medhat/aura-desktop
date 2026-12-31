@@ -1,4 +1,4 @@
-import type { OperationError, OperationResult } from './catalog'
+import type { OperationError, OperationResult, PageRequest } from './catalog'
 
 export interface SupplierValues {
   name: string
@@ -14,3 +14,14 @@ export interface Supplier extends SupplierValues {
 export type SaveSupplierInput = { mode:'create'; values:SupplierValues }
 export type SupplierError = OperationError | 'INVALID_PHONE' | 'DUPLICATE_PHONE'
 export type SupplierResult<T> = OperationResult<T,SupplierError>
+
+export interface SupplierFilter extends PageRequest {
+  search?: string
+  active?: boolean
+}
+export interface SupplierLookup extends PageRequest { search: string }
+export interface SupplierMatch {
+  id: number
+  name: string
+  phoneLast4: string | null
+}
