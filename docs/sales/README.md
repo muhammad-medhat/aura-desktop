@@ -1,6 +1,36 @@
-# Aura POS 6.7.5 | Sales invoices
+# Aura POS 6.7.6 | Checkout payments
 
-Apply these three files over 6.7.4. Schema 17 stays unchanged.
+Apply the four files over 6.7.5. Schema 17 stays unchanged.
+
+## Record confirmed payments
+
+Call the synchronous main-process cart service once with the cart used
+for the displayed quote and the confirmed payments. For example, for a
+total of 10000 minor units, the following returns 1000 in change.
+
+```ts
+const result = service.postSale({
+  ...cart,
+  expectedTotalMinor: 10000,
+  payments: [
+    { method: 'card', amountMinor: 4000, reference: 'TX-123' },
+    { method: 'cash', tenderedMinor: 7000 }
+  ]
+})
+```
+
+The receipt reports paidMinor 10000, balanceMinor 0 and changeMinor 1000.
+Use transfer or wallet with the same fields as card. Provide up to ten
+entries including at most one cash tender. The service reads back each
+receipt and checks the invoice balance inside the stock transaction.
+A partial payment can create customer debt under the Pro credit rules below.
+
+The service records payments confirmed outside Aura POS. It does not
+authorize cards, initiate transfers or reverse payments at a provider.
+Supply only transaction identifiers. Never enter account details, PINs or
+security codes. Numeric references resembling card numbers (12–19 digits
+with optional spaces or hyphens) are rejected. Reconcile external payments
+before retrying an uncertain result. No renderer or IPC changes are included.
 
 ## Create an invoice
 
@@ -9,8 +39,7 @@ from salesInvoiceRepository.ts within the main process. The stock guard owns
 the transaction. Pass a trusted synchronous settlement function that writes
 receipts on the same connection using the supplied invoice and actor ID.
 Return a SaleResult containing paidMinor, the amount applied after change.
-Never pass this callback through IPC. Production payment handling follows
-in the next step. The tests provide a cash fixture.
+Never pass this callback through IPC. The postSale implementation in salesPayments.ts supplies this callback.
 
 The writer saves the customer name and employee ID on the header. Each
 line captures the SKU, product label, unit, quantity, price, internal cost,
@@ -271,4 +300,4 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next implement payment validation and settlement.
+Next verify credit sales and customer balances across the full checkout flow.

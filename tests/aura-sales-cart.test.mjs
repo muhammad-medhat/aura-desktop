@@ -478,3 +478,111 @@ test('a full collision window fails closed and a rejected settlement keeps the e
   assert.equal(nextNumber(db),'1002')
   assert.equal(balance(db,1),2)
 })
+
+const paymentOrder=(payments,changes={})=>({...cart,expectedTotalMinor:100,payments,...changes})
+const tender=tenderedMinor=>({method:'cash',tenderedMinor})
+const card=amountMinor=>({method:'card',amountMinor})
+const transfers={method:'transfer',amountMinor:25,reference:' TX-123 '}
+const wallet={method:'wallet',amountMinor:15,reference:'محفظة-١٢'}
+function paymentRows(db){
+  return db.prepare('SELECT method,amount_minor,reference,user_id,direction FROM payments ORDER BY id')
+    .all().map(r=>Object.values(r))
+}
+
+for (const method of ['card','wallet','transfer','cash']) test('full payment by '+method,t=>{
+  const {s,db}=fixture(t)
+  const receipt=ok(s.postSale(paymentOrder([method==='cash'?tender(100):{method,amountMinor:100}])))
+  assert.deepEqual([receipt.paidMinor,receipt.balanceMinor,receipt.changeMinor],[100,0,0])
+  assert.deepEqual(paymentRows(db),[[method,100,null,1,'receipt']])
+  assert.equal(balance(db,1),2)
+})
+
+test('split tender in arbitrary order stores only applied cash and returns exact change',t=>{
+  const {s,db}=fixture(t)
+  const input=paymentOrder([tender(100),transfers,card(30),wallet])
+  const copy=structuredClone(input)
+  const r=ok(s.postSale(input))
+  assert.deepEqual(input,copy)
+  assert.deepEqual([r.totalMinor,r.paidMinor,r.balanceMinor,r.changeMinor],[100,100,0,70])
+  assert.deepEqual(paymentRows(db),[
+    ['transfer',25,'TX-123',1,'receipt'],['card',30,null,1,'receipt'],
+    ['wallet',15,'محفظة-١٢',1,'receipt'],['cash',30,null,1,'receipt']])
+  assert.equal(JSON.stringify(r).includes('TX-123'),false)
+})
+
+test('payment validation rejects invalid shapes, amounts, references and overpayment before writing',t=>{
+  const {s,db}=fixture(t)
+  let reads=0
+  const getter={method:'card',get amountMinor(){reads++;return 100}}
+  for(const payments of [
+    null,{},new Array(1),Array(11).fill(card(1)),[null],[getter],[new Proxy(card(100),{})],
+    [tender(1),tender(99)],[card(101)],[tender(1),card(100)],[card(90),wallet],
+    [tender(0)],[tender(-1)],[tender('100')],[card(0)],[card(0.5)],[card(NaN)],
+    [card(Infinity)],[tender(Number.MAX_SAFE_INTEGER+1)],[{...card(100),method:'other'}],
+    [{...tender(100),reference:'x'}],[{...card(100),cvv:'123'}],
+    ...[' ','a'.repeat(101),'a\nb','4111 1111 1111 1111',null,42].map(reference=>[{...card(100),reference}])
+  ]) fail(s.postSale(paymentOrder(payments)),'INVALID_PAYMENT')
+  fail(s.postSale(paymentOrder([card(100)],{userId:2})),'INVALID_INPUT')
+  fail(s.postSale(paymentOrder([tender(100)],{expectedTotalMinor:99})),'TOTAL_CHANGED')
+  assert.equal(reads,0)
+  assert.equal(nextNumber(db),undefined)
+  assert.equal(balance(db,1),3)
+  assert.deepEqual(paymentRows(db),[])
+})
+
+test('second receipt failure rolls back stock, numbering and previous payment',t=>{
+  const {db,s}=fixture(t)
+  db.exec("CREATE TRIGGER reject_cash BEFORE INSERT ON payments WHEN NEW.method='cash' BEGIN SELECT RAISE(ABORT,'fail'); END")
+  const input=paymentOrder([card(40),tender(80)])
+  fail(s.postSale(input),'FAILED')
+  assert.equal(db.isTransaction,false)
+  for(const table of ['payments','sale_items','sales']) assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0)
+  assert.equal(nextNumber(db),undefined)
+  assert.equal(balance(db,1),3)
+  db.exec('DROP TRIGGER reject_cash')
+  assert.equal(ok(s.postSale(input)).invoiceNo,'INV-000001')
+})
+
+test('session lock and unauthorized underpayment leave no partial receipts',t=>{
+  const {db,s,state}=fixture(t)
+  fail(s.postSale(paymentOrder([card(99)])),'FORBIDDEN')
+  fail(s.postSale(paymentOrder([])),'FORBIDDEN')
+  state.status='locked'
+  fail(s.postSale(paymentOrder([tender(100)])),'FORBIDDEN')
+  assert.equal(balance(db,1),3)
+  assert.deepEqual(paymentRows(db),[])
+  assert.equal(nextNumber(db),undefined)
+})
+
+test('zero total accepts no receipts and maximum cash tender stays exact',t=>{
+  const {db,s,state}=fixture(t)
+  state.user.role='manager'
+  const zero={discountMinor:100,expectedTotalMinor:0}
+  fail(s.postSale(paymentOrder([tender(1)],zero)),'INVALID_PAYMENT')
+  assert.equal(ok(s.postSale(paymentOrder([],zero))).paidMinor,0)
+  assert.deepEqual(paymentRows(db),[])
+  const result=ok(s.postSale(paymentOrder([tender(Number.MAX_SAFE_INTEGER)])))
+  assert.equal(result.changeMinor,Number.MAX_SAFE_INTEGER-100)
+  assert.deepEqual(paymentRows(db),[['cash',100,null,1,'receipt']])
+})
+
+test('partial split requires Pro management and an active customer',t=>{
+  const partial=paymentOrder([wallet,tender(25)],{customerId:1})
+  for(const edition of ['standard','pro']){
+    const {state,db,s}=fixture(t,edition)
+    fail(s.postSale(partial),'FORBIDDEN')
+    state.user.role='manager'
+    if(edition==='standard'){
+      fail(s.postSale(partial),'FORBIDDEN')
+      assert.deepEqual(paymentRows(db),[])
+      continue
+    }
+    fail(s.postSale({...partial,customerId:null}),'CUSTOMER_REQUIRED')
+    db.exec('UPDATE customers SET is_active=0')
+    fail(s.postSale(partial),'NOT_FOUND')
+    db.exec('UPDATE customers SET is_active=1')
+    const r=ok(s.postSale(partial))
+    assert.deepEqual([r.paidMinor,r.balanceMinor,r.changeMinor],[40,60,0])
+    assert.equal(db.prepare('SELECT balance_minor FROM sale_balances').get().balance_minor,60)
+  }
+})

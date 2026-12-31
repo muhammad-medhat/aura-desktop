@@ -1,3 +1,5 @@
+import { postSale } from '../database/salesPayments.ts'
+import type { PostSaleInput } from '../../shared/sales'
 import type { DatabaseSync } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { CartSource, SaleCart, SaleResult } from '../../shared/sales'
@@ -33,6 +35,10 @@ export function createSalesCartService(db: DatabaseSync, permissions: Permission
     }
   }
   return Object.freeze({
+    postSale(...args: [PostSaleInput]) {
+      if (args.length !== 1) return {ok:false,code:"INVALID_INPUT"} as const
+      return postSale(db,permissions,args[0])
+    },
     resolveProduct(...args: [CartSource]) {
       return guard(args,1,undefined,()=>repo.resolveProduct(...args))
     },
