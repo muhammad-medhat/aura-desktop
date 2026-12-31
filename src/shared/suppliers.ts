@@ -1,4 +1,4 @@
-import type { OperationError, OperationResult, PageRequest } from './catalog'
+import type { OperationError, OperationResult, Page, PageRequest } from './catalog'
 
 export interface SupplierValues {
   name: string
@@ -53,4 +53,14 @@ export interface SupplierHistoryFilter {
   supplierId: number
   beforeId?: number
   limit?: number
+}
+
+export interface SupplierBridge {
+  saveSupplier(input: SaveSupplierInput): Promise<SupplierResult<Supplier>>
+  getSupplier(id: number): Promise<SupplierResult<Supplier>>
+  listSuppliers(filter?: SupplierFilter): Promise<SupplierResult<Page<Supplier>>>
+  setSupplierActive(input: SetSupplierActiveInput): Promise<SupplierResult<Supplier>>
+  getSupplierBalance(id: number): Promise<SupplierResult<SupplierBalance>>
+  getSupplierPurchases(filter: SupplierHistoryFilter): Promise<SupplierResult<Page<SupplierPurchase>>>
+  lookupSuppliers(input: SupplierLookup): Promise<SupplierResult<Page<SupplierMatch>>>
 }

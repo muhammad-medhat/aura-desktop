@@ -46,7 +46,7 @@ export function inspectSupplierProfiles(db:DatabaseSync):number[] {
 }
 
 // Main only. The permission service belongs to the same store as this connection.
-export function createSupplierRepository(db: DatabaseSync, permissions: PermissionService) {
+export function createSupplierRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
   function saveSupplier(input: SaveSupplierInput): SupplierResult<Supplier> {
     return write({kind:'profile',input},arguments.length)
   }

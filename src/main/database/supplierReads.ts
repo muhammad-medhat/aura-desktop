@@ -55,7 +55,7 @@ function match(row:Row):SupplierMatch {
   return {...identity(row),phoneLast4}
 }
 
-export function createSupplierReads(db:DatabaseSync,permissions:PermissionService) {
+export function createSupplierReads(db:DatabaseSync,permissions:Pick<PermissionService, 'requirePermission'>) {
   function read<T>(purchase:boolean,run:()=>SupplierResult<T>,financial=false):SupplierResult<T> {
     function authorize() {
       try {
