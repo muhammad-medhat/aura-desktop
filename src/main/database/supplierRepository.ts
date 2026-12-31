@@ -2,7 +2,7 @@ import { createSupplierReads } from './supplierReads.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
-import type { SaveSupplierInput, Supplier, SupplierResult } from '../../shared/suppliers'
+import type { SetSupplierActiveInput, SaveSupplierInput, Supplier, SupplierResult } from '../../shared/suppliers'
 import { normalizeSupplierPhone } from './supplierPhone.ts'
 
 function exact(input: unknown, keys: string[]): boolean {
@@ -48,6 +48,16 @@ export function inspectSupplierProfiles(db:DatabaseSync):number[] {
 // Main only. The permission service belongs to the same store as this connection.
 export function createSupplierRepository(db: DatabaseSync, permissions: PermissionService) {
   function saveSupplier(input: SaveSupplierInput): SupplierResult<Supplier> {
+    return write({kind:'profile',input},arguments.length)
+  }
+
+  function setSupplierActive(input: SetSupplierActiveInput): SupplierResult<Supplier> {
+    return write({kind:'status',input},arguments.length)
+  }
+
+  type Command = {kind:'profile',input:SaveSupplierInput} | {kind:'status',input:SetSupplierActiveInput}
+
+  function write(command:Command, count:number): SupplierResult<Supplier> {
     function manager() {
       try { return permissions.requirePermission('suppliers.manage') } catch { return null }
     }
@@ -56,16 +66,28 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
         (actor.role !== 'admin' && actor.role !== 'manager')) return {ok:false,code:'FORBIDDEN'}
     const {id,role} = actor
     try {
-      if (arguments.length !== 1 ||
-          !((exact(input,['mode','values']) && input.mode==='create') ||
-            (exact(input,['mode','expected','values']) && input.mode==='edit' && validSnapshot(input.expected))) ||
-          !exact(input.values,['name','phone','address','notes'])) return {ok:false,code:'INVALID_INPUT'}
-      const expected = input.mode==='edit' ? input.expected : null
-      const name = clean(input.values.name,150)
-      const address = clean(input.values.address,300)
-      const notes = clean(input.values.notes,1000)
+      if (count!==1) return {ok:false,code:'INVALID_INPUT'}
+      let expected: Supplier | null
+      let values: SaveSupplierInput['values']
+      if (command.kind==='status') {
+        const {input} = command
+        if (!exact(input,['expected','active']) || typeof input.active!=='boolean' ||
+            !validSnapshot(input.expected)) return {ok:false,code:'INVALID_INPUT'}
+        expected = input.expected
+        values = expected
+      } else {
+        const {input} = command
+        if (!((exact(input,['mode','values']) && input.mode==='create') ||
+              (exact(input,['mode','expected','values']) && input.mode==='edit' && validSnapshot(input.expected))) ||
+            !exact(input.values,['name','phone','address','notes'])) return {ok:false,code:'INVALID_INPUT'}
+        expected = input.mode==='edit' ? input.expected : null
+        values = input.values
+      }
+      const name = clean(values.name,150)
+      const address = clean(values.address,300)
+      const notes = clean(values.notes,1000)
       if (!name || address === undefined || notes === undefined) return {ok:false,code:'INVALID_INPUT'}
-      const phone = normalizeSupplierPhone(input.values.phone)
+      const phone = normalizeSupplierPhone(values.phone)
       if (phone === undefined) return {ok:false,code:'INVALID_PHONE'}
       if (db.isTransaction) return {ok:false,code:'BUSY'}
       db.exec('BEGIN IMMEDIATE')
@@ -75,7 +97,7 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
         const authorized = () => manager()===actor && actor.id===id && actor.role===role &&
           db.isTransaction && !!staff.get(id,role)
         if (!authorized()) return {ok:false,code:'FORBIDDEN'}
-        if (Number(db.prepare('PRAGMA user_version').get()?.user_version)<18) return {ok:false,code:'FAILED'}
+        if (Number(db.prepare('PRAGMA user_version').get()?.user_version)<19) return {ok:false,code:'FAILED'}
         // The write lock keeps the snapshot check and the update indivisible.
         if (expected) {
           const current = db.prepare('SELECT * FROM suppliers WHERE id=?').get(expected.id)
@@ -85,10 +107,31 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
               current.is_active!==Number(expected.active) || current.created_at!==expected.createdAt) {
             return {ok:false,code:'STALE_RECORD'}
           }
-          if (!expected.active) return {ok:false,code:'INACTIVE'}
+          if (command.kind==='profile' && !expected.active) return {ok:false,code:'INACTIVE'}
         }
         if (phone !== null && db.prepare('SELECT 1 FROM suppliers WHERE phone=? AND id IS NOT ?')
             .get(phone,expected?.id ?? null)) return {ok:false,code:'DUPLICATE_PHONE'}
+
+        if (command.kind==='status') {
+          const {active,expected:prior} = command.input
+          if (active!==prior.active) {
+            // Separate debts and refunds must never cancel each other for archival.
+            if (!active && db.prepare(`SELECT 1 FROM purchase_balances
+                WHERE supplier_id=? AND balance_minor<>0 LIMIT 1`).get(prior.id)) {
+              return {ok:false,code:'UNSETTLED_INVOICES'}
+            }
+            const changed = db.prepare('UPDATE suppliers SET is_active=? WHERE id=? AND is_active=?')
+              .run(Number(active),prior.id,Number(prior.active))
+            if (changed.changes!==1) return {ok:false,code:'FAILED'}
+          }
+          const verified = db.prepare(`SELECT 1 FROM suppliers WHERE id=? AND is_active=?
+            AND name=? AND phone IS ? AND address IS ? AND notes IS ? AND created_at=?`)
+            .get(prior.id,Number(active),prior.name,prior.phone,prior.address,prior.notes,prior.createdAt)
+          if (!verified) return {ok:false,code:'FAILED'}
+          if (!authorized()) return {ok:false,code:'FORBIDDEN'}
+          db.exec('COMMIT')
+          return {ok:true,data:{...prior,active}}
+        }
 
         const result = expected
           ? db.prepare(`UPDATE suppliers SET name=?,phone=?,address=?,notes=?
@@ -115,11 +158,14 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
     } catch (error) {
       if (error instanceof Error && 'errcode' in error && typeof error.errcode==='number') {
         if ([5,6].includes(error.errcode & 255)) return {ok:false,code:'BUSY'}
+        if ((error.errcode & 255)===19 && error.message==='Unsettled supplier invoices') {
+          return {ok:false,code:'UNSETTLED_INVOICES'}
+        }
         if ((error.errcode & 255)===19 && ['Duplicate supplier phone','UNIQUE constraint failed: suppliers.phone']
           .includes(error.message)) return {ok:false,code:'DUPLICATE_PHONE'}
       }
       return {ok:false,code:'FAILED'}
     }
   }
-  return Object.freeze({saveSupplier,...createSupplierReads(db,permissions)})
+  return Object.freeze({saveSupplier,setSupplierActive,...createSupplierReads(db,permissions)})
 }

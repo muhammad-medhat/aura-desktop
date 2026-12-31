@@ -19,6 +19,7 @@ import { securityAuditMigration } from './migrations/015-security-audit.ts'
 import { customerPhonesMigration } from './migrations/016-customer-phones.ts'
 
 import { customerStatusMigration } from './migrations/017-customer-status.ts'
+import { supplierStatusMigration } from './migrations/019-supplier-status.ts'
 import { supplierPhonesMigration } from './migrations/018-supplier-phones.ts'
 
 interface Migration {
@@ -67,7 +68,8 @@ const migrations = defineMigrations([
   securityAuditMigration,
   customerPhonesMigration,
   customerStatusMigration,
-  supplierPhonesMigration
+  supplierPhonesMigration,
+  supplierStatusMigration
 ])
 
 // A validated sequence starts at 1 with no gaps, so its length is the target version.

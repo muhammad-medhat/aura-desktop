@@ -14,7 +14,8 @@ export interface Supplier extends SupplierValues {
 export type SaveSupplierInput =
   | { mode:'create'; values:SupplierValues }
   | { mode:'edit'; expected:Supplier; values:SupplierValues }
-export type SupplierError = OperationError | 'INVALID_PHONE' | 'DUPLICATE_PHONE'
+export interface SetSupplierActiveInput { expected: Supplier; active: boolean }
+export type SupplierError = OperationError | 'INVALID_PHONE' | 'DUPLICATE_PHONE' | 'UNSETTLED_INVOICES'
 export type SupplierResult<T> = OperationResult<T,SupplierError>
 
 export interface SupplierFilter extends PageRequest {
