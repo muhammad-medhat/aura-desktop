@@ -65,11 +65,20 @@ export interface ReturnQuote {
   refundableMinor:number // previous plus incremental
 }
 
+export type Refund =
+  | {method:'cash'; amountMinor:number}
+  | {method:'card'|'transfer'|'wallet'; amountMinor:number; reference?:string}
+export interface PostRefund {
+  saleId:number
+  expected:Revision
+  expectedRefundableMinor:number
+  refunds:readonly Refund[]
+}
 export interface PostReturn extends ReturnRequest {
   reason:string
   expectedReturnMinor:number
   expectedRefundableMinor:number
-  refunds:readonly [] // 6.8.4 records the return only. Payouts remain pending.
+  refunds:readonly Refund[]
 }
 export interface PostedAdjustment {
   saleId:number

@@ -407,7 +407,7 @@ test('reason, employee identity, quote amounts and payout boundary are enforced'
   for(const bad of [{...req,userId:2},{...req,get reason(){reads++;return 'x'}}, {...req,expectedReturnMinor:-1}]){
     fail(repo.postReturn(bad),'INVALID_INPUT')
   }
-  fail(repo.postReturn({...req,refunds:[refund(1)]}),'INVALID_REFUND')
+  fail(repo.postReturn({...req,refunds:[refund(151)]}),'INVALID_REFUND')
   fail(repo.postReturn({...req,expectedRefundableMinor:0}),'STALE_INVOICE')
   fail(repo.postReturn({...req,expectedReturnMinor:0}),'STALE_INVOICE')
   assert.equal(reads,0)
@@ -489,4 +489,148 @@ test('return writer never ends a caller transaction',t=>{
   fail(repo.postReturn(req),'BUSY')
   assert.equal(repo.db.isTransaction,true)
   repo.db.exec('ROLLBACK')
+})
+
+function settlement(repo,refunds,saleId=1){
+  const invoice=ok(repo.getInvoice({saleId}))
+  return {saleId,expected:invoice.revision,expectedRefundableMinor:invoice.refundDueMinor,refunds}
+}
+
+for(const method of ['cash','card','transfer','wallet']) test('immediate full '+method+' refund on a walk-in sale',t=>{
+  const repo=shop(t,150,null)
+  const result=ok(repo.postReturn({...proposal(repo),refunds:[{method,amountMinor:150}]}))
+  assert.deepEqual([result.returnedMinor,result.refundedMinor,result.balanceMinor],[150,150,0])
+  assert.deepEqual(result.paymentIds,[2])
+  assert.equal(result.revision.lastPaymentId,2)
+  assert.deepEqual(inventory(repo.db),[1500,2])
+  assert.equal(ok(repo.getInvoice(key)).paidMinor,0)
+  fail(repo.postRefund(settlement(repo,[refund(1)])),'INVALID_REFUND')
+})
+
+test('split refund with all methods, partial settlement, employee attribution and no second stock change',t=>{
+  const repo=shop(t)
+  repo.db.exec("INSERT INTO users(id,role_id,username,display_name,password_hash) SELECT 3,id,'boss','Manager','test' FROM roles WHERE code='manager'")
+  repo.state.user={id:3,role:'manager'}
+  const refunds=[refund(10),{...card(20),reference:' TX-1 '},
+    {method:'transfer',amountMinor:30,reference:'BANK-5'},{method:'wallet',amountMinor:40,reference:'محفظة-١'}]
+  const result=ok(repo.postReturn({...proposal(repo),refunds}))
+  assert.deepEqual(result.paymentIds,[2,3,4,5])
+  assert.equal(result.balanceMinor,-50)
+  const before=snapshot(repo.db)
+  assert.deepEqual(repo.db.prepare("SELECT user_id,method,amount_minor,reference FROM payments WHERE direction='refund' ORDER BY id")
+    .all().map(row=>Object.values(row)),[[3,'cash',10,null],[3,'card',20,'TX-1'],
+      [3,'transfer',30,'BANK-5'],[3,'wallet',40,'محفظة-١']])
+  const partialPayment=settlement(repo,[refund(5),card(10)])
+  const next=ok(repo.postRefund(partialPayment))
+  assert.deepEqual([next.returnItemIds,next.returnedMinor,next.refundedMinor,next.balanceMinor],[[],0,15,-35])
+  fail(repo.postRefund(partialPayment),'STALE_INVOICE')
+  assert.equal(ok(repo.postRefund(settlement(repo,[refund(35)]))).balanceMinor,0)
+  const after=snapshot(repo.db)
+  for(const index of [0,2,3]) assert.deepEqual(after[index],before[index])
+  assert.equal(after[5][0].balance_minor,0)
+})
+
+test('previous entitlement is included once and settlement cannot consume another invoice balance',t=>{
+  const repo=shop(t,70)
+  repo.sell()
+  ok(repo.postReturn(proposal(repo,partial(2,1))))
+  const next=proposal(repo)
+  assert.equal(next.expectedRefundableMinor,70)
+  fail(repo.postReturn({...next,refunds:[refund(60),card(11)]}),'INVALID_REFUND')
+  ok(repo.postReturn({...next,refunds:[refund(60)]}))
+  fail(repo.postRefund(settlement(repo,[refund(10)],2)),'INVALID_REFUND')
+  ok(repo.postRefund(settlement(repo,[refund(10)])))
+  assert.equal(ok(repo.getInvoice({saleId:2})).balanceMinor,80)
+  assert.equal(repo.db.prepare('SELECT balance_minor b FROM customer_balances').get().b,80)
+})
+
+test('unpaid credit cannot generate cash and a return first offsets outstanding debt',t=>{
+  for(const paid of [0,70]){
+    const repo=shop(t,paid)
+    const input=proposal(repo)
+    const before=snapshot(repo.db)
+    fail(repo.postReturn({...input,refunds:[refund(paid+1)]}),'INVALID_REFUND')
+    assert.deepEqual(snapshot(repo.db),before)
+    const done=ok(repo.postReturn({...input,refunds:paid?[card(paid)]:[]}))
+    assert.equal(done.balanceMinor,0)
+    assert.equal(done.refundedMinor,paid)
+  }
+})
+
+test('refund validation rejects unsafe amounts, hidden fields, invalid references and excessive splits',t=>{
+  const repo=shop(t)
+  ok(repo.postReturn(proposal(repo)))
+  const req=settlement(repo,[])
+  const before=snapshot(repo.db)
+  let reads=0
+  const accessor={method:'cash',get amountMinor(){reads++;return 1}}
+  for(const refunds of [[],null,{},new Array(1),Array(11).fill(card(1)),[accessor],[new Proxy(card(1),{})],
+    [null],[{method:'other',amountMinor:1}],[{...refund(1),reference:'bad'}],[cash(100)],
+    [{...card(1),pin:'secret'}],[refund(149),card(2)],[refund(1),card(Number.MAX_SAFE_INTEGER)],
+    ...[0,-1,0.1,'1',NaN,Infinity,2**53].map(n=>[refund(n)]),
+    ...['','  ','x\ny','4111 1111 1111 1111','x'.repeat(101),null,5].map(reference=>[{...card(1),reference}])]){
+    fail(repo.postRefund({...req,refunds}),'INVALID_REFUND')
+  }
+  fail(repo.postRefund({...req,refunds:[card(1)],userId:3}),'INVALID_INPUT')
+  fail(repo.postRefund({...req,refunds:[card(1)],expectedRefundableMinor:1}),'STALE_INVOICE')
+  assert.equal(reads,0)
+  assert.deepEqual(snapshot(repo.db),before)
+  assert.equal(ok(repo.postRefund({...req,refunds:Array(10).fill(refund(1))})).refundedMinor,10)
+})
+
+for(const immediate of [true,false]) test('second payment failure rolls back '+(immediate?'return and payouts':'pending settlement'),t=>{
+  const repo=shop(t)
+  if(!immediate) ok(repo.postReturn(proposal(repo)))
+  const refunds=[refund(10),card(140)]
+  const req=immediate?{...proposal(repo),refunds}:settlement(repo,refunds)
+  const post=immediate?repo.postReturn:repo.postRefund
+  const before=snapshot(repo.db)
+  repo.db.exec("CREATE TRIGGER deny_card AFTER INSERT ON payments WHEN NEW.method='card' BEGIN SELECT RAISE(ABORT,'fail'); END")
+  fail(post(req),'FAILED')
+  assert.equal(repo.db.isTransaction,false)
+  assert.deepEqual(snapshot(repo.db),before)
+  repo.db.exec('DROP TRIGGER deny_card')
+  assert.equal(ok(post(req)).balanceMinor,0)
+})
+
+test('concurrent payout requests cannot refund the same outstanding amount twice',t=>{
+  const repo=shop(t)
+  ok(repo.postReturn(proposal(repo)))
+  const req=settlement(repo,[refund(75)])
+  const b=new DatabaseSync(repo.file)
+  try {
+    b.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=0')
+    const other=createReturnsRepository(b,repo.permissions)
+    let race
+    const first=createReturnsRepository(repo.db,{...repo.permissions,requireInvoice(id){
+      if(!race) race=other.postRefund(req)
+      return repo.permissions.requireInvoice(id)
+    }})
+    ok(first.postRefund(req))
+    fail(race,'BUSY')
+    fail(other.postRefund(req),'STALE_INVOICE')
+    assert.equal(ok(other.getInvoice(key)).refundDueMinor,75)
+  } finally {b.close()}
+})
+
+test('session revocation, cashier access and unexpected ledger changes cannot settle pending funds',t=>{
+  const repo=shop(t)
+  ok(repo.postReturn(proposal(repo)))
+  const before=snapshot(repo.db)
+  const req=settlement(repo,[refund(150)])
+  repo.db.exec(`CREATE TRIGGER extra AFTER INSERT ON payments BEGIN
+    INSERT INTO stock_movements(variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(1,1,'adjustment',1,'unexpected'); END`)
+  fail(repo.postRefund(req),'FAILED')
+  repo.db.exec('DROP TRIGGER extra')
+  let checks=0
+  const revoked=createReturnsRepository(repo.db,{...repo.permissions,requirePermission(k){
+    if(++checks===3) repo.state.status='locked'
+    return repo.permissions.requirePermission(k)
+  }})
+  fail(revoked.postRefund(req),'FORBIDDEN')
+  repo.state.status='authenticated'
+  repo.state.user={id:2,role:'cashier'}
+  fail(repo.postRefund(req),'FORBIDDEN')
+  assert.deepEqual(snapshot(repo.db),before)
 })

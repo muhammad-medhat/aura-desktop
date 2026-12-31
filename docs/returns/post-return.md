@@ -1,6 +1,6 @@
-# Aura POS 6.8.4 | Record a return
+# Aura POS 6.8.5 | Record a return
 
-Extract these four files over 6.8.3 at the project root. No schema change.
+Extract these four files over 6.8.4 at the project root. No schema change.
 Use the main-process repository from invoice-lookup.md. The shared types
 in src/shared/returns.ts describe the currently implemented operations.
 
@@ -22,9 +22,63 @@ const result = returns.postReturn({
 })
 ```
 
-Use an empty refunds array. Nonempty arrays fail with INVALID_REFUND.
-This step records merchandise received and the resulting balance. No
-money moves. A later payout must use a separate validated refund operation.
+An empty refunds array leaves the entire amount pending. To record
+confirmed payouts with the return, replace that array with one to ten
+refunds. For example, to pay 700 minor units on an invoice with 1000
+refundable, use the following array. The remaining 300 stays pending.
+
+```ts
+const refunds = [
+  { method: 'cash', amountMinor: 200 },
+  { method: 'card', amountMinor: 500, reference: 'TX-845' }
+] as const
+```
+
+## Settle an existing refund
+
+Read the invoice again after each successful operation. Show the amount
+to the operator before confirmation. For the example above, the following
+would settle the remaining 300 without returning merchandise a second time.
+Here invoice is the reviewed data from a successful getInvoice call.
+
+```ts
+const payout = returns.postRefund({
+  saleId: invoice.saleId,
+  expected: invoice.revision,
+  expectedRefundableMinor: invoice.refundDueMinor,
+  refunds: [
+    { method: 'transfer', amountMinor: 100, reference: 'BANK-20' },
+    { method: 'wallet', amountMinor: 200, reference: 'W-10' }
+  ]
+})
+```
+
+A standalone settlement requires at least one payment. Each amount must be a
+positive safe integer in minor units. Cash uses the exact payout amount and
+has no reference or change. Electronic methods accept optional external
+transaction IDs up to 100 code points. Avoid sensitive payment data. The
+validator rejects control characters and card-number-shaped numeric values.
+The ceiling is the selected invoice's outstanding refund, including any new
+entitlement after debt reduction for a combined return. There is no
+customer-wide pooling or original-method matching.
+
+Each payout creates a payments row with direction refund and the signed-in
+employee. The result reports paymentIds, refundedMinor and the new revision.
+Standalone settlements have no new returnItemIds and returnedMinor is zero.
+The repository validates the amounts, actors, methods, references, number
+of writes, invoice and customer balances before committing. It rolls back
+the database transaction on any failure, including a rejected split payment.
+The write count assumes schema 17. Revisit it when adding audit triggers.
+
+## External payments
+
+The repository records confirmed payments. It does not send money or
+contact a bank, wallet or card processor. SQLite rollback cannot reverse
+an external payment. Reconcile against provider records before retrying a
+failed or uncertain operation. A reference is not an idempotency key.
+
+## Reading the result
+
 A positive balanceMinor means debt remains. A negative value means the
 invoice has a pending refund, including any earlier unpaid refund.
 The returnedMinor field measures the net value of goods received.
@@ -43,7 +97,7 @@ Disabled items remain disabled. All accepted units go back into stock.
 Handle damaged items through the inventory damage workflow.
 
 The write transaction acquires BEGIN IMMEDIATE, checks the session again,
-reads the latest invoice and validates both revision IDs, quantities and
+reads the latest invoice and validates both revision IDs, any quantities and
 expected totals. It verifies movement and line links, restored quantities,
 invoice totals and customer debt and refund changes before commit. A failure
 rolls back the entire operation. Caller-owned transactions remain untouched.

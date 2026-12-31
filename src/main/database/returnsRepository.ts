@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { createCustomerReads } from './customerReads.ts'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
-import type { InvoiceKey, PostReturn, PostedAdjustment, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
+import type { InvoiceKey, PostRefund, Refund, PostReturn, PostedAdjustment, ReturnQuote, ReturnRequest, ReturnError, ReturnInvoice, ReturnResult, ReturnableLine } from '../../shared/returns'
 
 class Invalid extends Error {
   readonly code: ReturnError
@@ -115,28 +115,32 @@ function reconstruct(db: DatabaseSync, saleId: number, invoiceNo: string, owner:
     eligible:lines.some(l=>l.eligible),refundDueMinor:Math.max(0,-balanceMinor)}
 }
 
-function exact(value: unknown, keys: string[]) {
-  check(value && typeof value === 'object' && !isProxy(value) && !Array.isArray(value),'INVALID_INPUT')
+function exact(value: unknown, keys: string[], code:ReturnError='INVALID_INPUT') {
+  check(value && typeof value === 'object' && !isProxy(value) && !Array.isArray(value),code)
   const proto = Object.getPrototypeOf(value)
   check((proto === Object.prototype || proto === null) && Reflect.ownKeys(value).length === keys.length &&
     keys.every(key=>{
       const d = Object.getOwnPropertyDescriptor(value,key)
       return d?.enumerable && 'value' in d
-    }),'INVALID_INPUT')
+    }),code)
+}
+
+function copyRevision(saleId:number,expected:ReturnRequest['expected']) {
+  exact(expected,['lastItemId','lastPaymentId'])
+  check(Number.isSafeInteger(saleId) && saleId>0 &&
+    Number.isSafeInteger(expected.lastItemId) && expected.lastItemId>0 &&
+    Number.isSafeInteger(expected.lastPaymentId) && expected.lastPaymentId>=0,'INVALID_INPUT')
+  return {saleId,expected:{...expected}}
 }
 
 // Copy only plain data before calling the database or any authorization hooks under the lock.
 function copyRequest(input: ReturnRequest): ReturnRequest {
   exact(input,['saleId','expected','selection'])
   const {saleId,expected,selection} = input
-  exact(expected,['lastItemId','lastPaymentId'])
-  check(Number.isSafeInteger(saleId) && saleId>0 &&
-    Number.isSafeInteger(expected.lastItemId) && expected.lastItemId>0 &&
-    Number.isSafeInteger(expected.lastPaymentId) && expected.lastPaymentId>=0,'INVALID_INPUT')
+  const base = copyRevision(saleId,expected)
   check(selection && typeof selection==='object' && !isProxy(selection),'INVALID_INPUT')
   const mode = Object.getOwnPropertyDescriptor(selection,'mode')?.value
   exact(selection,mode==='full' ? ['mode'] : ['mode','lines'])
-  const base = {saleId,expected:{...expected}}
   if (selection.mode==='full') return {...base,selection:{mode:'full'}}
   check(selection.mode==='partial','INVALID_INPUT')
   const rows = selection.lines
@@ -196,6 +200,59 @@ function calculate(invoice:ReturnInvoice,request:ReturnRequest): ReturnQuote {
     newRefundDueMinor,refundableMinor}
 }
 
+function copyRefunds(input:readonly Refund[],allowEmpty:boolean):Refund[] {
+  check(!isProxy(input) && Array.isArray(input) && Object.getPrototypeOf(input)===Array.prototype &&
+    input.length<=10 && (allowEmpty || input.length>0) &&
+    Reflect.ownKeys(input).length===input.length+1,'INVALID_REFUND')
+  const refunds:Refund[] = []
+  for (let i=0;i<input.length;i++) {
+    const d = Object.getOwnPropertyDescriptor(input,i)
+    check(d?.enumerable && 'value' in d,'INVALID_REFUND')
+    const p = d.value
+    check(p && typeof p==='object' && !isProxy(p),'INVALID_REFUND')
+    const hasRef = Object.prototype.hasOwnProperty.call(p,'reference')
+    exact(p,hasRef ? ['method','amountMinor','reference'] : ['method','amountMinor'],'INVALID_REFUND')
+    const {method,amountMinor} = p
+    check(Number.isSafeInteger(amountMinor) && amountMinor>0,'INVALID_REFUND')
+    check(method==='cash' || method==='card' || method==='transfer' || method==='wallet','INVALID_REFUND')
+    if (!hasRef) {
+      refunds.push({method,amountMinor})
+      continue
+    }
+    const raw = p.reference
+    check(method!=='cash' && typeof raw==='string' && raw.length<=200 &&
+      !/[\p{C}\p{Zl}\p{Zp}]/u.test(raw),'INVALID_REFUND')
+    const reference = raw.trim()
+    check(reference && [...reference].length<=100 && !/^(?:\p{Nd}[ -]*){12,19}$/u.test(reference),'INVALID_REFUND')
+    refunds.push({method,amountMinor,reference})
+  }
+  return refunds
+}
+
+function copySettlement(input:PostRefund):PostRefund {
+  exact(input,['saleId','expected','expectedRefundableMinor','refunds'])
+  const {saleId,expected,expectedRefundableMinor,refunds} = input
+  check(Number.isSafeInteger(expectedRefundableMinor) && expectedRefundableMinor>=0,'INVALID_INPUT')
+  return {...copyRevision(saleId,expected),expectedRefundableMinor,refunds:copyRefunds(refunds,false)}
+}
+
+function pay(db:DatabaseSync,invoice:ReturnInvoice,actorId:number,refunds:readonly Refund[]) {
+  const insert = db.prepare(`INSERT INTO payments(sale_id,user_id,direction,method,amount_minor,reference)
+    VALUES(?,?,'refund',?,?,?) RETURNING id`)
+  const ids = refunds.map(p=>integer(insert.get(invoice.saleId,actorId,p.method,p.amountMinor,
+    p.method==='cash'?null:p.reference??null)?.id,1))
+  const rows = db.prepare(`SELECT id,user_id,direction,method,amount_minor,reference FROM payments
+    WHERE sale_id=? AND id>? ORDER BY id`).all(invoice.saleId,invoice.revision.lastPaymentId)
+  check(rows.length===refunds.length)
+  for (const [i,p] of refunds.entries()) {
+    const row = rows[i]
+    check(row.id===ids[i] && row.user_id===actorId && row.direction==='refund' &&
+      row.method===p.method && row.amount_minor===p.amountMinor &&
+      row.reference===(p.method==='cash'?null:p.reference??null))
+  }
+  return ids
+}
+
 function copyPost(input: PostReturn): PostReturn {
   exact(input,['saleId','selection','expected','reason','expectedReturnMinor','expectedRefundableMinor','refunds'])
   const {saleId,selection,expected,reason,expectedReturnMinor,expectedRefundableMinor,refunds} = input
@@ -204,30 +261,15 @@ function copyPost(input: PostReturn): PostReturn {
     reason.trim().length<=1000 && Array.from(reason.trim()).length<=500,'INVALID_INPUT')
   check(Number.isSafeInteger(expectedReturnMinor) && expectedReturnMinor>=0 &&
     Number.isSafeInteger(expectedRefundableMinor) && expectedRefundableMinor>=0,'INVALID_INPUT')
-  check(!isProxy(refunds) && Array.isArray(refunds) && Object.getPrototypeOf(refunds)===Array.prototype &&
-    refunds.length===0 && Reflect.ownKeys(refunds).length===1,'INVALID_REFUND')
   return {...copyRequest({saleId,selection,expected}),reason:reason.trim(),
-    expectedReturnMinor,expectedRefundableMinor,refunds:[]}
+    expectedReturnMinor,expectedRefundableMinor,refunds:copyRefunds(refunds,true)}
 }
 
 type Context = {actorId:number; owner:number; customerId:number|null}
 
-// Called only by the transaction owner, after BEGIN IMMEDIATE and a fresh invoice read.
-function record(db:DatabaseSync, invoice:ReturnInvoice, request:PostReturn, context:Context):PostedAdjustment {
-  const {actorId,owner,customerId} = context
-  const {saleId,invoiceNo} = invoice
-  const quote = calculate(invoice,request)
-  check(quote.returnMinor===request.expectedReturnMinor &&
-    quote.refundableMinor===request.expectedRefundableMinor,'STALE_INVOICE')
-
-  function account() {
-    if (customerId===null) return null
-    const result = createCustomerReads(db).getCustomerBalance(customerId)
-    if (!result.ok) throw new Invalid(result.code==='BUSY'?'BUSY':'FAILED')
-    return result.data
-  }
-  const before = account()
-  if (before) integer(before.refundDueMinor+quote.newRefundDueMinor)
+function restore(db:DatabaseSync,invoice:ReturnInvoice,request:PostReturn,context:Context,quote:ReturnQuote) {
+  const {actorId} = context
+  const {saleId} = invoice
   const source = db.prepare('SELECT variant_id FROM sale_items WHERE id=? AND sale_id=? AND original_item_id IS NULL')
   const stock = db.prepare('SELECT quantity_scaled FROM inventory_balances WHERE variant_id=?')
   const targets = new Map<number,number>()
@@ -262,18 +304,53 @@ function record(db:DatabaseSync, invoice:ReturnInvoice, request:PostReturn, cont
       row.discount_minor===line.discountMinor && row.user_id===actorId && row.notes===request.reason)
   }
   for (const [variant,target] of targets) check(stock.get(variant)?.quantity_scaled===target)
+  return written.map(entry=>entry.id)
+}
+
+// The write lock covers eligibility, any stock restoration, every payout and final verification.
+function record(db:DatabaseSync, invoice:ReturnInvoice, request:PostReturn|PostRefund, context:Context):PostedAdjustment {
+  const {actorId,owner,customerId} = context
+  const {saleId,invoiceNo,revision} = invoice
+  check(request.expected.lastItemId===revision.lastItemId &&
+    request.expected.lastPaymentId===revision.lastPaymentId,'STALE_INVOICE')
+  const quote = 'selection' in request ? calculate(invoice,request) : null
+  if (quote && 'selection' in request) check(quote.returnMinor===request.expectedReturnMinor,'STALE_INVOICE')
+  const due = quote?.refundableMinor ?? invoice.refundDueMinor
+  check(due===request.expectedRefundableMinor,'STALE_INVOICE')
+  let refundedMinor = 0
+  for (const p of request.refunds) {
+    check(p.amountMinor<=due-refundedMinor,'INVALID_REFUND')
+    refundedMinor+=p.amountMinor
+  }
+  const returnedMinor = quote?.returnMinor ?? 0
+  function account() {
+    if (customerId===null) return null
+    const result = createCustomerReads(db).getCustomerBalance(customerId)
+    if (!result.ok) throw new Invalid(result.code==='BUSY'?'BUSY':'FAILED')
+    return result.data
+  }
+  const before = account()
+  const remainingDue = due-refundedMinor
+  const accountDue = before ? integer(before.refundDueMinor-invoice.refundDueMinor+remainingDue) : 0
+  // Schema 17 writes exactly two rows per returned item and one per refund.
+  const changes = ()=>integer(db.prepare('SELECT total_changes() AS n').get()?.n)
+  const start = changes()
+  const returnItemIds = quote && 'selection' in request
+    ? restore(db,invoice,request,context,quote) : []
+  const paymentIds = pay(db,invoice,actorId,request.refunds)
+  check(changes()-start===returnItemIds.length*2+paymentIds.length)
   const after = reconstruct(db,saleId,invoiceNo,owner,customerId)
-  check(after.netMinor===quote.remainingNetMinor && after.paidMinor===invoice.paidMinor &&
-    after.revision.lastPaymentId===invoice.revision.lastPaymentId &&
-    after.balanceMinor===invoice.balanceMinor-quote.returnMinor && after.refundDueMinor===quote.refundableMinor)
+  check(after.netMinor===invoice.netMinor-returnedMinor && after.paidMinor===invoice.paidMinor-refundedMinor &&
+    after.revision.lastItemId===(returnItemIds.at(-1)??revision.lastItemId) &&
+    after.revision.lastPaymentId===(paymentIds.at(-1)??revision.lastPaymentId) &&
+    after.balanceMinor===invoice.balanceMinor-returnedMinor+refundedMinor && after.refundDueMinor===remainingDue)
   if (before) {
     const current = account()
-    check(current && current.owedMinor===before.owedMinor-quote.debtReductionMinor &&
-      current.refundDueMinor===before.refundDueMinor+quote.newRefundDueMinor &&
-      current.balanceMinor===before.balanceMinor-quote.returnMinor)
+    check(current && current.owedMinor===before.owedMinor-(quote?.debtReductionMinor??0) &&
+      current.refundDueMinor===accountDue && current.balanceMinor===current.owedMinor-accountDue)
   }
-  return {saleId,revision:after.revision,returnItemIds:written.map(entry=>entry.id),paymentIds:[],
-    returnedMinor:quote.returnMinor,refundedMinor:0,balanceMinor:after.balanceMinor}
+  return {saleId,revision:after.revision,returnItemIds,paymentIds,returnedMinor,refundedMinor,
+    balanceMinor:after.balanceMinor}
 }
 
 export function createReturnsRepository(db:DatabaseSync,permissions:PermissionService) {
@@ -333,5 +410,11 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
       return {key:{saleId:request.saleId},project:(invoice,ctx)=>record(db,invoice,request,ctx)}
     })
   }
-  return Object.freeze({getInvoice,quoteReturn,postReturn})
+  function postRefund(input:PostRefund):ReturnResult<PostedAdjustment> {
+    return transact<PostedAdjustment>(arguments.length,'write',()=>{
+      const request = copySettlement(input)
+      return {key:{saleId:request.saleId},project:(invoice,ctx)=>record(db,invoice,request,ctx)}
+    })
+  }
+  return Object.freeze({getInvoice,quoteReturn,postReturn,postRefund})
 }
