@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { runMigrations } from '../../src/main/database/migrate.ts'
+import { backupMigrations } from '../../src/main/database/migrate.ts'
 import { createPolicy } from '../../src/main/editionPolicy.ts'
 import { createPermissionService } from '../../src/main/services/permissionService.ts'
 import { normalize,prototypeUpgrade,register,search,balance,history,write } from './reference.mjs'
@@ -10,7 +10,9 @@ function fixture(t,upgrade=true){
   const db=new DatabaseSync(':memory:')
   t.after(()=>db.close())
   db.exec('PRAGMA foreign_keys=ON')
-  runMigrations(db)
+  // The design prototype models the schema 17 upgrade, independent of later migrations.
+  for(const migration of backupMigrations.slice(0,17)) db.exec(migration.sql)
+  db.exec('PRAGMA user_version=17')
   db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
     SELECT 1,id,'owner','Owner','fixture' FROM roles WHERE code='admin';
     INSERT INTO products(id,name_en) VALUES(1,'Ring');
