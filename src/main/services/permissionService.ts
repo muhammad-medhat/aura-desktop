@@ -27,6 +27,7 @@ const rules = {
   'sales.create': ['sales', staff],
   'sales.discount': ['sales', management],
   'sales.return': ['salesReturns', management],
+  'sales.refund': ['salesReturns', management],
   'sales.credit': ['creditSales', management],
   'invoices.own': ['invoices', staff],
   'invoices.all': ['invoices', management],

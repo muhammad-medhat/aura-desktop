@@ -14,7 +14,7 @@ const basic = ['dashboard.basic','products.lookup','sales.create','invoices.own'
   'invoices.print','customers.lookup','language.change','theme.change']
 const management = ['dashboard.full','products.manage','products.cost','categories.manage',
   'units.manage','variants.manage','barcodes.manage','inventory.view','inventory.adjust',
-  'inventory.lowStock','sales.discount','sales.return','invoices.all','customers.manage','reports.view']
+  'inventory.lowStock','sales.discount','sales.return','sales.refund','invoices.all','customers.manage','reports.view']
 const owner = ['settings.manage','users.manage','backup.manage']
 const pro = ['sales.credit','suppliers.manage','suppliers.balances','purchases.manage',
   'expenses.manage','reports.advanced']

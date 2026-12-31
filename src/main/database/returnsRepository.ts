@@ -454,7 +454,7 @@ function historyPage(db:DatabaseSync,filter:ReturnType<typeof historyFilter>,aut
   return {items,invoices:[...invoices.values()],more,nextCursor}
 }
 
-export function createReturnsRepository(db:DatabaseSync,permissions:PermissionService) {
+export function createReturnsRepository(db:DatabaseSync,permissions:Pick<PermissionService,'requireInvoice'|'requirePermission'>) {
   type Actor = ReturnType<PermissionService['requirePermission']>
   function transaction<T>(mode:'read'|'write', prepare:(actor:Actor)=>{
     run:()=>T; recheck:()=>void
@@ -488,13 +488,18 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
     }
   }
   function transact<T>(count:number, mode:'read'|'write',
-    prepare:()=>{key:InvoiceKey; project:(invoice:ReturnInvoice,context:Context)=>T}):ReturnResult<T> {
+    prepare:()=>{key:InvoiceKey; payout?:boolean; project:(invoice:ReturnInvoice,context:Context)=>T}):ReturnResult<T> {
     return transaction(mode,actor=>{
       check(count===1,'INVALID_INPUT')
-      const {key,project} = prepare()
+      const {key,project,payout} = prepare()
+      const authorizePayout = ()=>{
+        if (payout) check(permissions.requirePermission('sales.refund')===actor,'FORBIDDEN')
+      }
+      authorizePayout()
       const query = lookup(key)
       let owner:number
       const run = ()=>{
+        authorizePayout()
         const header = db.prepare(`SELECT id,invoice_no,user_id,customer_id,instr(invoice_no,char(0)) AS nul
           FROM sales WHERE ${query.sql}`).get(query.value)
         check(header,'NOT_FOUND')
@@ -506,7 +511,10 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
         const invoice = reconstruct(db,integer(header.id,1),label(header.invoice_no),owner,customerId)
         return project(invoice,{actorId:actor.id,owner,customerId})
       }
-      return {run,recheck:()=>check(permissions.requireInvoice(owner)===actor,'FORBIDDEN')}
+      return {run,recheck:()=>{
+        check(permissions.requireInvoice(owner)===actor,'FORBIDDEN')
+        authorizePayout()
+      }}
     })
   }
 
@@ -532,13 +540,13 @@ export function createReturnsRepository(db:DatabaseSync,permissions:PermissionSe
   function postReturn(input:PostReturn):ReturnResult<PostedAdjustment> {
     return transact<PostedAdjustment>(arguments.length,'write',()=>{
       const request = copyPost(input)
-      return {key:{saleId:request.saleId},project:(invoice,ctx)=>record(db,invoice,request,ctx)}
+      return {key:{saleId:request.saleId},payout:request.refunds.length>0,project:(invoice,ctx)=>record(db,invoice,request,ctx)}
     })
   }
   function postRefund(input:PostRefund):ReturnResult<PostedAdjustment> {
     return transact<PostedAdjustment>(arguments.length,'write',()=>{
       const request = copySettlement(input)
-      return {key:{saleId:request.saleId},project:(invoice,ctx)=>record(db,invoice,request,ctx)}
+      return {key:{saleId:request.saleId},payout:request.refunds.length>0,project:(invoice,ctx)=>record(db,invoice,request,ctx)}
     })
   }
   return Object.freeze({getInvoice,quoteReturn,postReturn,postRefund,listHistory})
