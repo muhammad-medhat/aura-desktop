@@ -1,3 +1,5 @@
+import { readBalance, readPurchases } from './supplierFinance.ts'
+import type { SupplierBalance, SupplierHistoryFilter, SupplierPurchase } from '../../shared/suppliers'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { Page } from '../../shared/catalog'
@@ -54,10 +56,11 @@ function match(row:Row):SupplierMatch {
 }
 
 export function createSupplierReads(db:DatabaseSync,permissions:PermissionService) {
-  function read<T>(purchase:boolean,run:()=>SupplierResult<T>):SupplierResult<T> {
+  function read<T>(purchase:boolean,run:()=>SupplierResult<T>,financial=false):SupplierResult<T> {
     function authorize() {
       try {
         const actor=permissions.requirePermission('suppliers.manage')
+        if (financial && permissions.requirePermission('suppliers.balances')!==actor) return null
         if (purchase && permissions.requirePermission('purchases.manage')!==actor) return null
         return actor
       } catch { return null }
@@ -132,5 +135,13 @@ export function createSupplierReads(db:DatabaseSync,permissions:PermissionServic
     return read<Page<SupplierMatch>>(true,()=>arguments.length!==1 ? {ok:false,code:'INVALID_INPUT'} :
       page(filter,true,match))
   }
-  return {getSupplier,listSuppliers,lookupSuppliers}
+  function getSupplierBalance(id:number):SupplierResult<SupplierBalance> {
+    return read<SupplierBalance>(false,()=>arguments.length===1 ? readBalance(db,id) :
+      {ok:false,code:'INVALID_INPUT'},true)
+  }
+  function getSupplierPurchases(input:SupplierHistoryFilter):SupplierResult<Page<SupplierPurchase>> {
+    return read<Page<SupplierPurchase>>(true,()=>arguments.length===1 ? readPurchases(db,input) :
+      {ok:false,code:'INVALID_INPUT'},true)
+  }
+  return {getSupplier,listSuppliers,lookupSuppliers,getSupplierBalance,getSupplierPurchases}
 }

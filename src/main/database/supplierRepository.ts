@@ -59,7 +59,11 @@ export function createSupplierRepository(db: DatabaseSync, permissions: Permissi
 
   function write(command:Command, count:number): SupplierResult<Supplier> {
     function manager() {
-      try { return permissions.requirePermission('suppliers.manage') } catch { return null }
+      try {
+        const actor = permissions.requirePermission('suppliers.manage')
+        if (command.kind==='status' && permissions.requirePermission('suppliers.balances')!==actor) return null
+        return actor
+      } catch { return null }
     }
     const actor = manager()
     if (!actor || !Number.isSafeInteger(actor.id) || actor.id < 1 ||

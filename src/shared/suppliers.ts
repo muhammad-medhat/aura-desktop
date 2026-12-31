@@ -28,3 +28,29 @@ export interface SupplierMatch {
   name: string
   phoneLast4: string | null
 }
+export interface SupplierBalance {
+  supplierId:number
+  owedMinor:number
+  refundDueMinor:number
+  balanceMinor:number
+}
+export interface SupplierPurchase {
+  id:number
+  supplierId:number
+  supplierName:string
+  invoiceNo:string
+  supplierInvoiceNo:string|null
+  createdAt:string
+  purchasedMinor:number
+  returnedMinor:number
+  sentMinor:number
+  refundedMinor:number
+  netMinor:number
+  paidMinor:number
+  balanceMinor:number
+}
+export interface SupplierHistoryFilter {
+  supplierId: number
+  beforeId?: number
+  limit?: number
+}
