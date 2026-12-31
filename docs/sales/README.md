@@ -1,6 +1,34 @@
-# Aura POS 6.7.7 | Credit checkout
+# Aura POS 6.7.8 | Checkout integration tests
 
-Apply the five files over 6.7.6. Schema 17 stays unchanged.
+Apply the four files over 6.7.7. No production code or schema changes.
+
+## Run the checks
+
+With Node 24 and project dependencies installed, run from the project root
+
+    node scripts/verify-sales.cjs
+
+The runner checks the sales design and TypeScript contract, then invokes
+the existing customer, inventory and catalog verification chain. This
+includes the production build and every tests/*.test.mjs file. The final
+success message is "PASS Step 6.7.8 checkout integration and regression checks."
+
+For checkout integration alone run
+
+    node --test tests/aura-sales-integration.test.mjs
+
+The tests use temporary file-backed SQLite databases with WAL, foreign keys,
+the real migrations, temporary employee logins and the main-process services.
+They do not read store data. Two workers log in independently and wait at a
+shared gate before posting. Either can win the last 1.250 m of cord. Exactly
+one sale must commit. With sufficient stock, both credit sales must survive
+with distinct invoices and correct employee links, receipts and debt.
+
+Failure tests compare persisted records before and after a rejected payment
+and a deferred constraint failure at commit. Other checks cover stale prices,
+stock changes, locked sessions, role restrictions and edition boundaries.
+The tests exercise backend checkout. They do not simulate a payment terminal,
+printer, renderer or IPC transport.
 
 ## Sell on account
 
@@ -334,4 +362,3 @@ The examples use disposable databases, simple product fixtures, simulated
 sessions and actual migration triggers. The arithmetic helper and SQL example
 are design checks only. Production must additionally enforce the input
 boundary, session lifecycle, reference validation and post-write checks above.
-Next complete end-to-end checkout integration and regression testing.
