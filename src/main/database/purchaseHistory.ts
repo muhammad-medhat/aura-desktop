@@ -108,6 +108,12 @@ function reader(db:DatabaseSync) {
     FROM purchase_items i LEFT JOIN stock_movements m ON m.id=i.movement_id
     LEFT JOIN product_variants v ON v.id=i.variant_id LEFT JOIN units u ON u.id=v.unit_id
     WHERE i.purchase_id=? ORDER BY i.id`)
+  // A corrupt return attached to another header would otherwise be invisible here.
+  const invalid = db.prepare(`SELECT 1 FROM purchase_items i
+    JOIN purchase_items r ON r.original_item_id=i.id
+    LEFT JOIN stock_movements m ON m.id=r.movement_id
+    LEFT JOIN users u ON u.id=m.user_id
+    WHERE i.purchase_id=? AND (r.purchase_id<>i.purchase_id OR u.id IS NULL) LIMIT 1`)
   const entries=db.prepare(`SELECT f.*,u.id employee FROM supplier_payments f
     LEFT JOIN users u ON u.id=f.user_id WHERE f.purchase_id=? ORDER BY f.id DESC`)
   return (h:Row,collect?:(p:PurchasePaymentEntry)=>void):PurchaseDetail=>{
@@ -116,6 +122,7 @@ function reader(db:DatabaseSync) {
     verify(positive(purchaseId) && positive(supplierId) && h.live_supplier===supplierId &&
       positive(employeeId) && employeeId===h.employee && label(invoiceNo) && label(supplierName) &&
       (supplierInvoiceNo===null || label(supplierInvoiceNo)) && stamp(createdAt))
+    verify(!invalid.get(purchaseId))
     let grossMinor=0,discountMinor=0,returnedMinor=0,returnCount=0
     const originals=new Map<number,PurchaseHistoryLine>()
     for (const r of lines.iterate(purchaseId)) {
@@ -162,6 +169,7 @@ function reader(db:DatabaseSync) {
     const purchasedMinor=amount(grossMinor-discountMinor)
     const netMinor=amount(purchasedMinor-returnedMinor),paidMinor=amount(sentMinor-refundedMinor)
     const balanceMinor=netMinor-paidMinor
+    verify(refundedMinor<=returnedMinor && (refundedMinor===0 || balanceMinor<=0))
     verify(sentMinor<=purchasedMinor && netMinor===h.net_minor && paidMinor===h.paid_minor &&
       balanceMinor===h.balance_minor)
     return {purchaseId,invoiceNo,supplierId,supplierName,supplierInvoiceNo,employeeId,createdAt,
@@ -175,14 +183,16 @@ export function readPurchase(db:DatabaseSync,key:PurchaseKey) {
 }
 
 const registered=new WeakSet<DatabaseSync>()
-export function readPurchaseHistory(db:DatabaseSync,input:PurchaseHistoryFilter) {
-  record(input,['supplierId','search','balance','from','to','limit','cursor'])
+export function readPurchaseHistory(db:DatabaseSync,input:PurchaseHistoryFilter, invoiceOnly=false) {
+  if (invoiceOnly) record(input,['supplierId','search','limit','cursor'],['search'])
+  else record(input,['supplierId','search','balance','from','to','limit','cursor'])
   const f=Object.assign(Object.create(null) as PurchaseHistoryFilter,input)
   const {supplierId,search,balance,from,to}=f
   valid(supplierId===undefined || positive(supplierId))
+  if (invoiceOnly) valid(search!==undefined)
   valid(search===undefined || (label(search) && search.length<=240 && [...search].length<=120 && nameKey(search)))
   valid(balance===undefined || ['outstanding','settled','refundDue','open'].includes(balance))
-  const range=bounds(f,JSON.stringify(['purchase',supplierId,search,balance,from,to]))
+  const range=bounds(f,JSON.stringify([invoiceOnly?'purchase-return':'purchase',supplierId,search,balance,from,to]))
   const where:string[]=[],args:(number|string)[]=[]
   if (supplierId) { where.push('p.supplier_id=?'); args.push(supplierId) }
   if (range.before) { where.push('p.id<?'); args.push(range.before) }
@@ -193,9 +203,11 @@ export function readPurchaseHistory(db:DatabaseSync,input:PurchaseHistoryFilter)
       db.function('purchase_search',{directOnly:true,deterministic:true},s=>typeof s==='string'?nameKey(s):'')
       registered.add(db)
     }
-    where.push('('+['p.supplier_name','s.name','p.invoice_no','p.supplier_invoice_no']
+    const columns=invoiceOnly ? ['p.invoice_no','p.supplier_invoice_no']
+      : ['p.supplier_name','s.name','p.invoice_no','p.supplier_invoice_no']
+    where.push('('+columns
       .map(column=>'instr(purchase_search('+column+'),?)>0').join(' OR ')+')')
-    args.push(...Array(4).fill(nameKey(search)))
+    args.push(...Array(columns.length).fill(nameKey(search)))
   }
   if (balance) {
     const comparison={outstanding:'>0',settled:'=0',refundDue:'<0',open:'<>0'}[balance]

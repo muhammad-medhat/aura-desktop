@@ -1,3 +1,5 @@
+import { readReturnInvoice } from './purchaseReturnInvoice.ts'
+import type { ReturnInvoiceSearch } from '../../shared/purchaseReturns'
 import { PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
 import type { PurchaseHistoryFilter, PurchaseKey, PurchasePaymentFilter } from '../../shared/purchases'
 import { recordPayments } from './purchasePayments.ts'
@@ -153,7 +155,7 @@ function checkQuote(expected: PurchaseQuote, current: PurchaseQuote) {
   }
 }
 
-export function createPurchaseRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
+function purchaseTransaction(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
   function transact<T>(count: number, write: boolean, run: (actorId:number)=>T): PurchaseResult<T> {
     function authorize() {
       try {
@@ -202,6 +204,11 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Pick<Per
       return {ok:false,code:'FAILED'}
     }
   }
+  return transact
+}
+
+export function createPurchaseRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
+  const transact = purchaseTransaction(db, permissions)
   function resolveVariant(input: PurchaseSource) {
     return transact(arguments.length,false,()=>resolve(db,input))
   }
@@ -273,4 +280,15 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Pick<Per
     return transact(arguments.length,false,()=>readPurchasePayments(db,filter))
   }
   return Object.freeze({getPurchase,listPurchases,listPurchasePayments,resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase,payPurchase})
+}
+
+export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
+  const transact = purchaseTransaction(db, permissions)
+  function lookup(key: PurchaseKey) {
+    return transact(arguments.length, false, () => readReturnInvoice(db, key))
+  }
+  function search(filter: ReturnInvoiceSearch) {
+    return transact(arguments.length, false, () => readPurchaseHistory(db, filter, true))
+  }
+  return Object.freeze({lookup, search})
 }
