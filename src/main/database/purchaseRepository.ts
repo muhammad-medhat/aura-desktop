@@ -1,7 +1,8 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { priceInvoice } from './invoicePricing.ts'
 import { isProxy } from 'node:util/types'
 import type { AddPurchaseItem, PurchaseDraft, PurchaseDraftLine, PurchaseError, PurchaseResult,
-  PurchaseSelection, PurchaseSource, ResolvedPurchaseDraft } from '../../shared/purchases'
+  PurchaseQuote, PurchaseSelection, PurchaseSource, ResolvedPurchaseDraft } from '../../shared/purchases'
 import { isUnitPrecision, parseUnitQuantity } from '../../shared/unitQuantity.ts'
 import type { PermissionService } from '../services/permissionService'
 
@@ -156,6 +157,24 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
   function validateDraft(input: PurchaseDraft) {
     return read(arguments.length,()=>validate(db,copyDraft(input,false)))
   }
+  function quotePurchase(input: PurchaseDraft): PurchaseResult<PurchaseQuote> {
+    return read(arguments.length,()=>{
+      const draft = validate(db,copyDraft(input,false))
+      // The negotiated invoice cost is independent of the catalog suggestion.
+      const priced = priceInvoice(draft.lines.map(line=>({
+        variantId:line.variantId, decimalPlaces:line.decimalPlaces,
+        quantityScaled:line.quantityScaled, unitAmountMinor:line.unitCostMinor,
+        discountMinor:line.discountMinor
+      })),draft.discountMinor)
+      if (!priced.ok) throw new DraftError(priced.code)
+      const lines = draft.lines.map((line,index)=>{
+        const {variantId,sku,itemName,unitCode,decimalPlaces,quantityScaled,unitCostMinor} = line
+        return {variantId,sku,itemName,unitCode,decimalPlaces,quantityScaled,unitCostMinor,
+          ...priced.data.lines[index]}
+      })
+      return {...draft,...priced.data,lines}
+    })
+  }
   function addPurchaseItem(input: AddPurchaseItem): PurchaseResult<PurchaseDraft> {
     return read(arguments.length,()=>{
       exact(input,['draft','source','quantity'])
@@ -170,5 +189,5 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
       return next
     })
   }
-  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem})
+  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem,quotePurchase})
 }

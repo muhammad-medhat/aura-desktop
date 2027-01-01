@@ -40,5 +40,17 @@ export interface ResolvedPurchaseDraft extends Omit<PurchaseDraft, 'lines'> {
   lines: readonly ResolvedPurchaseLine[]
 }
 export type PurchaseError = OperationError | 'INVALID_QUANTITY' | 'DUPLICATE_VARIANT' |
-  'INVALID_DISCOUNT' | 'DUPLICATE_INVOICE'
+  'INVALID_DISCOUNT' | 'DUPLICATE_INVOICE' | 'AMOUNT_OVERFLOW'
 export type PurchaseResult<T> = OperationResult<T, PurchaseError>
+
+export interface PricedPurchaseLine extends Omit<ResolvedPurchaseLine, 'suggestedCostMinor'> {
+  grossMinor: number
+  discountMinor: number // Item discount plus allocated invoice share.
+  totalMinor: number
+}
+export interface PurchaseQuote extends Omit<ResolvedPurchaseDraft, 'lines'> {
+  lines: readonly PricedPurchaseLine[]
+  grossMinor: number
+  discountMinor: number // Combined discounts across all lines.
+  totalMinor: number
+}
