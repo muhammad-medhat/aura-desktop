@@ -6,9 +6,16 @@ import { createPolicy } from '../src/main/editionPolicy.ts'
 import { createPermissionService } from '../src/main/services/permissionService.ts'
 import { createPurchaseRepository } from "../src/main/database/purchaseRepository.ts"
 
-function shop(t,file=":memory:"){
-  const db=new DatabaseSync(file)
-  t.after(()=>db.close())
+function shop(t, disk = false){
+  const dir = disk ? mkdtempSync(join(tmpdir(), 'aura-payment-')) : null
+  const file = dir ? join(dir, 'shop.db') : ':memory:'
+  let db
+  // Windows requires SQLite handles to be closed before directory removal.
+  t.after(() => {
+    if (db?.isOpen) db.close()
+    if (dir) rmSync(dir, {recursive:true, force:true, maxRetries:5, retryDelay:100})
+  })
+  db = new DatabaseSync(file)
   db.exec('PRAGMA foreign_keys=ON')
   runMigrations(db)
   db.exec(`INSERT INTO users(id,role_id,username,display_name,password_hash)
@@ -29,7 +36,7 @@ function shop(t,file=":memory:"){
     UPDATE products SET name_ar='شريط',category_id=1 WHERE id=2;
     INSERT INTO product_variants(product_id,unit_id,sku,barcode,name_ar,cost_minor,price_minor)
       SELECT 2,id,'0012','X-03','أحمر',250,420 FROM units WHERE code='m'`)
-  return {db,auth,perms,state,draft,...createPurchaseRepository(db,perms)}
+  return {file,db,auth,perms,state,draft,...createPurchaseRepository(db,perms)}
 }
 function ok(result){assert.equal(result.ok,true,JSON.stringify(result));return result.data}
 function fail(result,code='INVALID_INPUT'){assert.deepEqual(result,{ok:false,code})}
@@ -167,10 +174,8 @@ test('aggregate payable check accounts for payments made during posting',t=>{
   assert.equal(post(r,[part(Number.MAX_SAFE_INTEGER)]).balanceMinor,0)
 })
 test('separate SQLite writers cannot settle the same snapshot twice',t=>{
-  const root=mkdtempSync(join(tmpdir(),'aura-payment-')),file=join(root,'shop.db')
-  t.after(()=>rmSync(root,{recursive:true,force:true,maxRetries:5}))
-  const r=shop(t,file), input=pay(post(r),part(100))
-  const second=new DatabaseSync(file)
+  const r=shop(t,true), input=pay(post(r),part(100))
+  const second=new DatabaseSync(r.file)
   try {
     second.exec('PRAGMA busy_timeout=0')
     const other=createPurchaseRepository(second,r.perms)
