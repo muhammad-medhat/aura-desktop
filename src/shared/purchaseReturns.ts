@@ -28,7 +28,7 @@ export interface PurchaseReturnPick {
 
 export interface PurchaseReturnDraft {
   purchaseId: number
-  selection: {mode:'full'} | {mode:'partial', lines:readonly PurchaseReturnPick[]}
+  selection: {mode:'full'} | {mode:'partial', lines:readonly (PurchaseReturnPick | {itemId:number, quantity:string})[]}
 }
 
 export interface PurchaseReturnQuoteLine extends PurchaseReturnPick {

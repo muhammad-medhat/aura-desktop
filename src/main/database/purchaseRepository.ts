@@ -156,11 +156,14 @@ function checkQuote(expected: PurchaseQuote | PurchaseReturnQuote, current: Purc
   }
 }
 
-function purchaseTransaction(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
-  function transact<T>(count: number, write: boolean, run: (actorId:number)=>T): PurchaseResult<T> {
+function purchaseTransaction(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>, returns = false) {
+  function transact<T>(count: number, write: boolean, run: (actorId:number, requireRefund:()=>void)=>T,
+    refundRequired = false): PurchaseResult<T> {
     function authorize() {
       try {
         const actor = permissions.requirePermission('purchases.manage')
+        if (returns && permissions.requirePermission('purchases.return') !== actor) return null
+        if (refundRequired && permissions.requirePermission('purchases.refund') !== actor) return null
         for (const permission of ['suppliers.manage','suppliers.balances','products.cost'] as const) {
           if (permissions.requirePermission(permission) !== actor) return null
         }
@@ -184,7 +187,11 @@ function purchaseTransaction(db: DatabaseSync, permissions: Pick<PermissionServi
         if (write) verify()
         else check(staff.get(id,role),'FORBIDDEN')
         check(count === 1)
-        result = {ok:true,data:run(id)}
+        result = {ok:true,data:run(id, () => {
+          // Once a split is requested, its grant also remains mandatory at commit.
+          refundRequired = true
+          verify()
+        })}
         if (write) verify()
         db.exec('COMMIT')
       } catch (e) {
@@ -297,16 +304,20 @@ function returnSelection(input: PurchaseReturnDraft) {
   const lines = s.lines
   check(!isProxy(lines) && Array.isArray(lines) && Object.getPrototypeOf(lines) === Array.prototype &&
     lines.length > 0 && lines.length <= 100 && Reflect.ownKeys(lines).length === lines.length + 1)
-  const picks = new Map<number,number>()
+  const picks = new Map<number,number|string>()
   for (let i=0; i<lines.length; i++) {
     const d = Object.getOwnPropertyDescriptor(lines,i)
     check(d?.enumerable && 'value' in d)
-    exact(d.value, ['itemId','quantityScaled'])
-    const {itemId,quantityScaled} = d.value
+    const row = d.value
+    check(row && typeof row === 'object' && !isProxy(row))
+    const decimal = Object.hasOwn(row,'quantity')
+    exact(row, ['itemId',decimal ? 'quantity' : 'quantityScaled'])
+    const itemId = row.itemId
+    const value = decimal ? row.quantity : row.quantityScaled
     check(positive(itemId))
-    check(positive(quantityScaled),'INVALID_QUANTITY')
+    check(decimal ? typeof value === 'string' : positive(value),'INVALID_QUANTITY')
     check(!picks.has(itemId),'INVALID_RETURN')
-    picks.set(itemId,quantityScaled)
+    picks.set(itemId,value)
   }
   return picks
 }
@@ -320,8 +331,10 @@ function calculatePurchaseReturn(db: DatabaseSync, input: PurchaseReturnDraft) {
   let grossMinor = 0, discountMinor = 0, creditMinor = 0
   for (const line of invoice.lines) {
     const {itemId, returnedQuantityScaled:previousScaled} = line
-    const quantityScaled = picks ? picks.get(itemId) : line.remainingQuantityScaled
-    if (!quantityScaled) continue
+    const value = picks ? picks.get(itemId) : line.remainingQuantityScaled
+    if (value === undefined || value === 0) continue
+    const quantityScaled = typeof value === 'string' ? parseUnitQuantity(value,line.decimalPlaces) : value
+    check(positive(quantityScaled),'INVALID_QUANTITY')
     check(quantityScaled <= line.remainingQuantityScaled,'INVALID_QUANTITY')
     check(quantityScaled <= line.stockScaled,'INSUFFICIENT_STOCK')
 
@@ -365,13 +378,14 @@ function calculatePurchaseReturn(db: DatabaseSync, input: PurchaseReturnDraft) {
 
 // Called only inside purchaseTransaction's writer lock. All monetary values,
 // identifiers and labels come from the verified invoice and freshly computed quote.
-function recordReturn(db: DatabaseSync, actorId: number, input: PostPurchaseReturn): PostedPurchaseReturn {
+function recordReturn(db: DatabaseSync, actorId: number, input: PostPurchaseReturn, requireRefund:()=>void): PostedPurchaseReturn {
   exact(input,['purchaseId','selection','expected','reason','refunds'])
   const {purchaseId,selection,expected,reason,refunds} = input
   check(typeof reason === 'string' && !/[\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) &&
     text(reason.trim(),500),'INVALID_REASON')
   const notes = reason.trim()
   const parts = copyPayments(refunds,true)
+  if (parts.length) requireRefund()
   const {invoice,quote} = calculatePurchaseReturn(db,{purchaseId,selection})
   checkQuote(expected,quote)
 
@@ -459,7 +473,7 @@ function collectRefunds(db: DatabaseSync, actorId: number, before: ReturnInvoice
 }
 
 export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
-  const transact = purchaseTransaction(db, permissions)
+  const transact = purchaseTransaction(db, permissions, true)
   function lookup(key: PurchaseKey) {
     return transact(arguments.length, false, () => readReturnInvoice(db, key))
   }
@@ -470,7 +484,7 @@ export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pi
     return transact(arguments.length, false, () => calculatePurchaseReturn(db,input).quote)
   }
   function post(input: PostPurchaseReturn) {
-    return transact(arguments.length, true, actorId => recordReturn(db,actorId,input))
+    return transact(arguments.length, true, (actorId,requireRefund) => recordReturn(db,actorId,input,requireRefund))
   }
   function receive(input: ReceiveSupplierRefund) {
     return transact(arguments.length, true, actorId => {
@@ -481,7 +495,7 @@ export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pi
       const invoice = readReturnInvoice(db,{purchaseId})
       check(invoice.pendingRefundMinor === expectedPendingMinor,'STALE_RECORD')
       return collectRefunds(db,actorId,invoice,parts)
-    })
+    }, true)
   }
   function history(filter: PurchaseEventFilter = {}) {
     return transact(Math.max(1,arguments.length), false, () => readPurchaseEvents(db,filter))

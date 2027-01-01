@@ -17,6 +17,7 @@ const management = ['dashboard.full','products.manage','products.cost','categori
   'inventory.lowStock','sales.discount','sales.return','sales.refund','invoices.all','customers.manage','reports.view']
 const owner = ['settings.manage','users.manage','backup.manage']
 const pro = ['sales.credit','suppliers.manage','suppliers.balances','purchases.manage',
+  'purchases.return','purchases.refund',
   'expenses.manage','reports.advanced']
 const all = [...basic,...management,...owner,...pro,'permissions.manage','audit.view']
 

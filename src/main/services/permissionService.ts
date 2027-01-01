@@ -37,6 +37,8 @@ const rules = {
   'suppliers.manage': ['suppliers', management],
   'suppliers.balances': ['supplierBalances', management],
   'purchases.manage': ['purchases', management],
+  'purchases.return': ['purchases', management],
+  'purchases.refund': ['purchases', management],
   'expenses.manage': ['expenses', management],
   'reports.view': ['reports', management],
   'reports.advanced': ['advancedReports', management],
