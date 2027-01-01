@@ -1,8 +1,9 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { insertPurchase } from './purchaseInvoice.ts'
 import { priceInvoice } from './invoicePricing.ts'
 import { isProxy } from 'node:util/types'
 import type { AddPurchaseItem, PurchaseDraft, PurchaseDraftLine, PurchaseError, PurchaseResult,
-  PurchaseQuote, PurchaseSelection, PurchaseSource, ResolvedPurchaseDraft } from '../../shared/purchases'
+  PostPurchaseInput, PostedPurchase, PurchaseQuote, PurchaseSelection, PurchaseSource, ResolvedPurchaseDraft } from '../../shared/purchases'
 import { isUnitPrecision, parseUnitQuantity } from '../../shared/unitQuantity.ts'
 import type { PermissionService } from '../services/permissionService'
 
@@ -108,8 +109,29 @@ function validate(db: DatabaseSync, draft: PurchaseDraft): ResolvedPurchaseDraft
   return {supplierId,supplierName:supplier.name,supplierInvoiceNo,discountMinor,lines:resolved}
 }
 
+// Compare only plain data fields. Never call accessors or write caller-supplied snapshots.
+function checkQuote(expected: PurchaseQuote, current: PurchaseQuote) {
+  exact(expected,Object.keys(current))
+  const {lines,...amounts} = current
+  for (const key of Object.keys(amounts) as (keyof typeof amounts)[]) {
+    check(expected[key] === amounts[key],'STALE_RECORD')
+  }
+  const supplied = expected.lines
+  check(!isProxy(supplied) && Array.isArray(supplied) && Object.getPrototypeOf(supplied) === Array.prototype &&
+    supplied.length <= 100 && Reflect.ownKeys(supplied).length === supplied.length+1)
+  check(supplied.length === lines.length,'STALE_RECORD')
+  for (const [i,line] of lines.entries()) {
+    const field = Object.getOwnPropertyDescriptor(supplied,i)
+    check(field?.enumerable && 'value' in field)
+    exact(field.value,Object.keys(line))
+    for (const key of Object.keys(line) as (keyof typeof line)[]) {
+      check(field.value[key] === line[key],'STALE_RECORD')
+    }
+  }
+}
+
 export function createPurchaseRepository(db: DatabaseSync, permissions: PermissionService) {
-  function read<T>(count: number, run: ()=>T): PurchaseResult<T> {
+  function transact<T>(count: number, write: boolean, run: (actorId:number)=>T): PurchaseResult<T> {
     function authorize() {
       try {
         const actor = permissions.requirePermission('purchases.manage')
@@ -129,20 +151,26 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
       const staff = db.prepare(`SELECT 1 FROM users u JOIN roles r ON r.id=u.role_id
         WHERE u.id=? AND r.code=? AND u.is_active=1 AND u.must_change_password=0`)
       let result: PurchaseResult<T>
-      db.exec('BEGIN')
+      const verify = () => check(authorize() === actor && actor.id === id && actor.role === role &&
+        staff.get(id,role),'FORBIDDEN')
+      db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
       try {
-        check(staff.get(id,role),'FORBIDDEN')
+        if (write) verify()
+        else check(staff.get(id,role),'FORBIDDEN')
         check(count === 1)
-        result = {ok:true,data:run()}
+        result = {ok:true,data:run(id)}
+        if (write) verify()
         db.exec('COMMIT')
       } catch (e) {
         if (!(e instanceof DraftError)) throw e
         result = {ok:false,code:e.code}
       } finally {
-        if (db.isTransaction) db.exec('ROLLBACK')
+        if (db.isTransaction) {
+          try { db.exec('ROLLBACK') } catch (error) { db.close(); throw error }
+        }
       }
       // Recheck outside the SQLite snapshot so live personnel changes are visible.
-      check(authorize() === actor && actor.id === id && actor.role === role && staff.get(id,role),'FORBIDDEN')
+      if (!write) verify()
       return result
     } catch (e) {
       if (e instanceof DraftError) return {ok:false,code:e.code}
@@ -152,31 +180,45 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
     }
   }
   function resolveVariant(input: PurchaseSource) {
-    return read(arguments.length,()=>resolve(db,input))
+    return transact(arguments.length,false,()=>resolve(db,input))
   }
   function validateDraft(input: PurchaseDraft) {
-    return read(arguments.length,()=>validate(db,copyDraft(input,false)))
+    return transact(arguments.length,false,()=>validate(db,copyDraft(input,false)))
+  }
+  function calculate(input: PurchaseDraft): PurchaseQuote {
+    const draft = validate(db,copyDraft(input,false))
+    // The negotiated invoice cost is independent of the catalog suggestion.
+    const priced = priceInvoice(draft.lines.map(line=>({
+      variantId:line.variantId, decimalPlaces:line.decimalPlaces,
+      quantityScaled:line.quantityScaled, unitAmountMinor:line.unitCostMinor,
+      discountMinor:line.discountMinor
+    })),draft.discountMinor)
+    if (!priced.ok) throw new DraftError(priced.code)
+    const lines = draft.lines.map((line,index)=>{
+      const {variantId,sku,itemName,unitCode,decimalPlaces,quantityScaled,unitCostMinor} = line
+      return {variantId,sku,itemName,unitCode,decimalPlaces,quantityScaled,unitCostMinor,
+        ...priced.data.lines[index]}
+    })
+    return {...draft,...priced.data,lines}
   }
   function quotePurchase(input: PurchaseDraft): PurchaseResult<PurchaseQuote> {
-    return read(arguments.length,()=>{
-      const draft = validate(db,copyDraft(input,false))
-      // The negotiated invoice cost is independent of the catalog suggestion.
-      const priced = priceInvoice(draft.lines.map(line=>({
-        variantId:line.variantId, decimalPlaces:line.decimalPlaces,
-        quantityScaled:line.quantityScaled, unitAmountMinor:line.unitCostMinor,
-        discountMinor:line.discountMinor
-      })),draft.discountMinor)
-      if (!priced.ok) throw new DraftError(priced.code)
-      const lines = draft.lines.map((line,index)=>{
-        const {variantId,sku,itemName,unitCode,decimalPlaces,quantityScaled,unitCostMinor} = line
-        return {variantId,sku,itemName,unitCode,decimalPlaces,quantityScaled,unitCostMinor,
-          ...priced.data.lines[index]}
-      })
-      return {...draft,...priced.data,lines}
+    return transact(arguments.length,false,()=>calculate(input))
+  }
+  function postPurchase(input: PostPurchaseInput): PurchaseResult<PostedPurchase> {
+    return transact(arguments.length,true,actorId=>{
+      exact(input,['draft','expected','payments'])
+      const {payments,expected} = input
+      check(!isProxy(payments) && Array.isArray(payments) && Object.getPrototypeOf(payments) === Array.prototype &&
+        payments.length === 0 && Reflect.ownKeys(payments).length === 1,'INVALID_PAYMENT')
+      const quote = calculate(input.draft)
+      checkQuote(expected,quote)
+      const result = insertPurchase(db,quote,actorId)
+      if (!result.ok) throw new DraftError(result.code)
+      return result.data
     })
   }
   function addPurchaseItem(input: AddPurchaseItem): PurchaseResult<PurchaseDraft> {
-    return read(arguments.length,()=>{
+    return transact(arguments.length,false,()=>{
       exact(input,['draft','source','quantity'])
       const draft = copyDraft(input.draft,true)
       const item = resolve(db,input.source)
@@ -189,5 +231,5 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
       return next
     })
   }
-  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem,quotePurchase})
+  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase})
 }

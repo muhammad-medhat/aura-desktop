@@ -40,7 +40,7 @@ export interface ResolvedPurchaseDraft extends Omit<PurchaseDraft, 'lines'> {
   lines: readonly ResolvedPurchaseLine[]
 }
 export type PurchaseError = OperationError | 'INVALID_QUANTITY' | 'DUPLICATE_VARIANT' |
-  'INVALID_DISCOUNT' | 'DUPLICATE_INVOICE' | 'AMOUNT_OVERFLOW'
+  'INVALID_DISCOUNT' | 'DUPLICATE_INVOICE' | 'AMOUNT_OVERFLOW' | 'INVALID_INVOICE_SETTINGS' | 'INVALID_PAYMENT'
 export type PurchaseResult<T> = OperationResult<T, PurchaseError>
 
 export interface PricedPurchaseLine extends Omit<ResolvedPurchaseLine, 'suggestedCostMinor'> {
@@ -53,4 +53,16 @@ export interface PurchaseQuote extends Omit<ResolvedPurchaseDraft, 'lines'> {
   grossMinor: number
   discountMinor: number // Combined discounts across all lines.
   totalMinor: number
+}
+
+export interface PostPurchaseInput {
+  draft: PurchaseDraft
+  expected: PurchaseQuote
+  payments: readonly [] // Only unpaid posting until the supplier payment step.
+}
+export interface PostedPurchase extends PurchaseQuote {
+  purchaseId: number
+  invoiceNo: string
+  paidMinor: number
+  balanceMinor: number
 }
