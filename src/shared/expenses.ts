@@ -1,6 +1,6 @@
 import type { CatalogName, OperationError, OperationResult } from './catalog'
 
-export type ExpenseError = OperationError | 'DUPLICATE_CATEGORY'
+export type ExpenseError = OperationError | 'DUPLICATE_CATEGORY' | 'INVALID_DATE' | 'INVALID_AMOUNT' | 'INVALID_METHOD'
 export type ExpenseResult<T> = OperationResult<T, ExpenseError>
 export type ExpenseCategory = CatalogName & {id:number, active:boolean, createdAt:string}
 export interface ExpenseCategoryFilter {
@@ -14,4 +14,25 @@ export interface RenameExpenseCategory {
 export interface SetExpenseCategoryActive {
   expected: ExpenseCategory
   active: boolean
+}
+
+export type ExpenseMethod = 'cash' | 'card' | 'transfer' | 'wallet'
+export interface ExpenseDraft {
+  categoryId: number
+  expenseDate: string // Local shop date, YYYY-MM-DD
+  amountMinor: number
+  method: ExpenseMethod
+  description: string
+  reference: string | null
+}
+export interface ExpenseEmployee {
+  id: number
+  displayName: string
+}
+export interface Expense extends ExpenseDraft {
+  id: number
+  category: ExpenseCategory
+  recordedBy: ExpenseEmployee
+  createdAt: string // SQLite UTC
+  voidInfo: {by:ExpenseEmployee, at:string, reason:string} | null
 }

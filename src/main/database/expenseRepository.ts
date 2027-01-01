@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
 import type { CatalogName } from '../../shared/catalog'
-import type { ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
+import type { Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
   RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
 import { nameKey } from './contactSearch.ts'
 
@@ -50,8 +50,32 @@ function decode(row: Record<string,SQLOutputValue>): ExpenseCategory {
   return {...base,nameAr,nameEn}
 }
 
+function businessDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) return false
+  const day = new Date(value+'T00:00:00Z')
+  return Number.isFinite(day.valueOf()) && day.toISOString().slice(0,10) === value
+}
+
+function expenseText(value: unknown, max: number): string {
+  check(typeof value === 'string' && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value))
+  const text = value.trim()
+  check(text.length <= 2*max && [...text].length <= max && /[^\s\p{M}ـ]/u.test(text))
+  return text
+}
+
+function expenseDraft(input: ExpenseDraft): ExpenseDraft {
+  fields(input,['categoryId','expenseDate','amountMinor','method','description','reference'])
+  const {categoryId,expenseDate,amountMinor,method,description,reference} = input
+  check(positive(categoryId))
+  check(businessDate(expenseDate),'INVALID_DATE')
+  check(positive(amountMinor),'INVALID_AMOUNT')
+  check(method === 'cash' || method === 'card' || method === 'transfer' || method === 'wallet','INVALID_METHOD')
+  return {categoryId,expenseDate,amountMinor,method,description:expenseText(description,500),
+    reference:reference === null ? null : expenseText(reference,100)}
+}
+
 export function createExpenseRepository(db:DatabaseSync, permissions:Pick<PermissionService,'requirePermission'>) {
-  function transact<T>(count:number, write:boolean, run:()=>T):ExpenseResult<T> {
+  function transact<T>(count:number, write:boolean, run:(actorId:number)=>T):ExpenseResult<T> {
     function authorize() {
       try { return permissions.requirePermission('expenses.manage') }
       catch { throw new ExpenseFailure('FORBIDDEN') }
@@ -71,7 +95,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       try {
         verify()
         check(count === 1)
-        result = {ok:true,data:run()}
+        result = {ok:true,data:run(id)}
         if (write) verify()
         db.exec('COMMIT')
       } catch (error) {
@@ -173,5 +197,30 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       return saved
     })
   }
-  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive})
+  function record(input: ExpenseDraft): ExpenseResult<Expense> {
+    return transact(arguments.length,true,actorId=>{
+      const draft = expenseDraft(input)
+      const {categoryId,expenseDate,amountMinor,method,description,reference} = draft
+      // Recheck the selected category after BEGIN IMMEDIATE, even for old drafts.
+      const category = get(categoryId)
+      check(category.active,'INACTIVE')
+      const inserted = db.prepare(`INSERT INTO expenses
+        (category_id,user_id,expense_date,amount_minor,method,description,reference)
+        VALUES(?,?,?,?,?,?,?) RETURNING id,created_at`)
+        .get(categoryId,actorId,expenseDate,amountMinor,method,description,reference)
+      check(inserted && positive(inserted.id) && typeof inserted.created_at === 'string','FAILED')
+
+      // RETURNING runs before AFTER triggers. Verify the stored entry as well.
+      const row = db.prepare(`SELECT e.*,u.display_name FROM expenses e
+        JOIN users u ON u.id=e.user_id WHERE e.id=?`).get(inserted.id)
+      check(row && row.category_id === categoryId && row.user_id === actorId &&
+        row.expense_date === expenseDate && row.amount_minor === amountMinor && row.method === method &&
+        row.description === description && row.reference === reference && row.created_at === inserted.created_at &&
+        row.voided_by === null && row.voided_at === null && row.void_reason === null &&
+        typeof row.display_name === 'string' && row.display_name.trim(),'FAILED')
+      return {...draft,id:inserted.id,category,createdAt:inserted.created_at,
+        recordedBy:{id:actorId,displayName:row.display_name},voidInfo:null}
+    })
+  }
+  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record})
 }
