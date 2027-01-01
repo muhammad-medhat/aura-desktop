@@ -1,5 +1,6 @@
 import { readReturnInvoice } from './purchaseReturnInvoice.ts'
-import type { PostPurchaseReturn, PostedPurchaseReturn, PurchaseReturnDraft, PurchaseReturnQuote, PurchaseReturnQuoteLine, ReturnInvoiceSearch } from '../../shared/purchaseReturns'
+import type { ReceiveSupplierRefund, SupplierRefundReceipt, ReturnInvoice,
+  PostPurchaseReturn, PostedPurchaseReturn, PurchaseReturnDraft, PurchaseReturnQuote, PurchaseReturnQuoteLine, ReturnInvoiceSearch } from '../../shared/purchaseReturns'
 import { PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
 import type { PurchaseHistoryFilter, PurchaseKey, PurchasePaymentFilter } from '../../shared/purchases'
 import { recordPayments } from './purchasePayments.ts'
@@ -370,8 +371,7 @@ function recordReturn(db: DatabaseSync, actorId: number, input: PostPurchaseRetu
   check(typeof reason === 'string' && !/[\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) &&
     text(reason.trim(),500),'INVALID_REASON')
   const notes = reason.trim()
-  check(!isProxy(refunds) && Array.isArray(refunds) && Object.getPrototypeOf(refunds) === Array.prototype &&
-    refunds.length === 0 && Reflect.ownKeys(refunds).length === 1,'INVALID_PAYMENT')
+  const parts = copyPayments(refunds,true)
   const {invoice,quote} = calculatePurchaseReturn(db,{purchaseId,selection})
   checkQuote(expected,quote)
 
@@ -412,8 +412,50 @@ function recordReturn(db: DatabaseSync, actorId: number, input: PostPurchaseRetu
       linked.get(returnItemIds[index],purchaseId,line.itemId,movementIds[index],actorId,notes,
         line.quantityScaled,line.grossMinor,line.discountMinor),'FAILED')
   }
-  return {purchaseId,returnItemIds,movementIds,refundIds:[],balanceMinor:after.balanceMinor,
-    pendingMinor:after.pendingRefundMinor}
+  return {...collectRefunds(db,actorId,after,parts),returnItemIds,movementIds}
+}
+
+// Both paths own BEGIN IMMEDIATE. The invoice's negative balance, never the
+// supplier's net position, limits receipts. Never add an unchecked split total.
+function collectRefunds(db: DatabaseSync, actorId: number, before: ReturnInvoice,
+  refunds: readonly PurchasePayment[]): SupplierRefundReceipt {
+  const {purchaseId, supplierId} = before
+  let pendingMinor = before.pendingRefundMinor
+  for (const part of refunds) {
+    check(part.amountMinor <= pendingMinor,'INVALID_PAYMENT')
+    pendingMinor -= part.amountMinor
+  }
+  const receivedMinor = before.pendingRefundMinor - pendingMinor
+  const refundIds: number[] = []
+  const insert = db.prepare(`INSERT INTO supplier_payments
+    (purchase_id,user_id,direction,method,amount_minor,reference)
+    VALUES(?,?,'refund',?,?,?) RETURNING id`)
+  for (const {method,amountMinor,reference} of refunds) {
+    const id = insert.get(purchaseId,actorId,method,amountMinor,reference)?.id
+    check(positive(id),'FAILED')
+    refundIds.push(id)
+  }
+
+  const after = refunds.length ? readReturnInvoice(db,{purchaseId}) : before
+  check(after.supplierId === supplierId && after.netMinor === before.netMinor &&
+    after.sentMinor === before.sentMinor && after.paymentCount === before.paymentCount &&
+    after.refundCount === before.refundCount + refunds.length &&
+    after.refundedMinor === before.refundedMinor + receivedMinor &&
+    after.balanceMinor === before.balanceMinor + receivedMinor &&
+    after.pendingRefundMinor === pendingMinor && after.returnCount === before.returnCount &&
+    after.lines.length === before.lines.length && after.lines.every((l,i) =>
+      l.itemId === before.lines[i].itemId && l.stockScaled === before.lines[i].stockScaled &&
+      l.remainingQuantityScaled === before.lines[i].remainingQuantityScaled),'FAILED')
+  const match = db.prepare(`SELECT 1 FROM supplier_payments WHERE id=? AND purchase_id=?
+    AND user_id=? AND direction='refund' AND method=? AND amount_minor=? AND reference IS ?`)
+  for (const [i,p] of refunds.entries()) {
+    check(match.get(refundIds[i],purchaseId,actorId,p.method,p.amountMinor,p.reference),'FAILED')
+  }
+  const account = db.prepare(`SELECT sum(max(balance_minor,0)) <= ? AND
+    sum(max(-balance_minor,0)) <= ? AS safe FROM purchase_balances WHERE supplier_id=?`)
+    .get(Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER,supplierId)
+  check(account?.safe === 1,'AMOUNT_OVERFLOW')
+  return {purchaseId,refundIds,receivedMinor,balanceMinor:after.balanceMinor,pendingMinor}
 }
 
 export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
@@ -430,5 +472,16 @@ export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pi
   function post(input: PostPurchaseReturn) {
     return transact(arguments.length, true, actorId => recordReturn(db,actorId,input))
   }
-  return Object.freeze({lookup, search, quote, post})
+  function receive(input: ReceiveSupplierRefund) {
+    return transact(arguments.length, true, actorId => {
+      exact(input,['purchaseId','expectedPendingMinor','refunds'])
+      const {purchaseId,expectedPendingMinor,refunds} = input
+      check(positive(purchaseId) && natural(expectedPendingMinor))
+      const parts = copyPayments(refunds,false)
+      const invoice = readReturnInvoice(db,{purchaseId})
+      check(invoice.pendingRefundMinor === expectedPendingMinor,'STALE_RECORD')
+      return collectRefunds(db,actorId,invoice,parts)
+    })
+  }
+  return Object.freeze({lookup, search, quote, post, receive})
 }

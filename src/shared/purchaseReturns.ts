@@ -1,4 +1,4 @@
-import type { PurchaseCursor, PurchaseDetail, PurchaseHistoryLine } from './purchases'
+import type { PurchasePayment, PurchaseCursor, PurchaseDetail, PurchaseHistoryLine } from './purchases'
 
 export interface ReturnInvoiceSearch {
   search: string
@@ -57,14 +57,24 @@ export interface PurchaseReturnQuote {
 export interface PostPurchaseReturn extends PurchaseReturnDraft {
   expected: PurchaseReturnQuote
   reason: string
-  refunds: readonly [] // Pending only until receipt recording is enabled.
+  refunds: readonly PurchasePayment[]
 }
 
-export interface PostedPurchaseReturn {
+export interface ReceiveSupplierRefund {
   purchaseId: number
-  returnItemIds: readonly number[]
-  movementIds: readonly number[]
+  expectedPendingMinor: number
+  refunds: readonly PurchasePayment[]
+}
+
+export interface SupplierRefundReceipt {
+  purchaseId: number
   refundIds: readonly number[]
+  receivedMinor: number
   balanceMinor: number
   pendingMinor: number
+}
+
+export interface PostedPurchaseReturn extends SupplierRefundReceipt {
+  returnItemIds: readonly number[]
+  movementIds: readonly number[]
 }
