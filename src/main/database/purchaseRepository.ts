@@ -1,3 +1,5 @@
+import { PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
+import type { PurchaseHistoryFilter, PurchaseKey, PurchasePaymentFilter } from '../../shared/purchases'
 import { recordPayments } from './purchasePayments.ts'
 import type { PayPurchaseInput, PurchasePayment, PurchaseSettlement } from '../../shared/purchases'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
@@ -183,7 +185,7 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
         if (write) verify()
         db.exec('COMMIT')
       } catch (e) {
-        if (!(e instanceof DraftError)) throw e
+        if (!(e instanceof DraftError || e instanceof PurchaseReadError)) throw e
         result = {ok:false,code:e.code}
       } finally {
         if (db.isTransaction) {
@@ -261,5 +263,14 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
       return next
     })
   }
-  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase,payPurchase})
+  function getPurchase(input: PurchaseKey) {
+    return transact(arguments.length,false,()=>readPurchase(db,input))
+  }
+  function listPurchases(filter: PurchaseHistoryFilter = {}) {
+    return transact(Math.max(1,arguments.length),false,()=>readPurchaseHistory(db,filter))
+  }
+  function listPurchasePayments(filter: PurchasePaymentFilter) {
+    return transact(arguments.length,false,()=>readPurchasePayments(db,filter))
+  }
+  return Object.freeze({getPurchase,listPurchases,listPurchasePayments,resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase,payPurchase})
 }

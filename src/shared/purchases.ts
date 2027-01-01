@@ -78,3 +78,66 @@ export interface PurchaseSettlement {
 export interface PostedPurchase extends PurchaseQuote, PurchaseSettlement {
   invoiceNo: string
 }
+
+export type PurchaseKey = { purchaseId:number } | { invoiceNo:string } |
+  { supplierId:number; supplierInvoiceNo:string }
+export type PurchaseBalanceFilter = 'outstanding' | 'settled' | 'refundDue' | 'open'
+export interface PurchaseCursor {
+  beforeId:number
+  scope:string
+}
+interface PurchasePageFilter {
+  from?:string // Inclusive UTC calendar dates.
+  to?:string
+  limit?:number
+  cursor?:PurchaseCursor
+}
+export interface PurchaseHistoryFilter extends PurchasePageFilter {
+  supplierId?:number
+  search?:string
+  balance?:PurchaseBalanceFilter
+}
+export interface PurchasePaymentFilter extends PurchasePageFilter {
+  purchaseId:number
+  direction?:'payment'|'refund'
+}
+export interface PurchasePage<T> {
+  items:readonly T[]
+  more:boolean
+  nextCursor:PurchaseCursor|null
+}
+export interface PurchaseSummary extends PurchaseSettlement {
+  invoiceNo:string
+  supplierId:number
+  supplierName:string
+  supplierInvoiceNo:string|null
+  employeeId:number
+  createdAt:string
+  grossMinor:number
+  discountMinor:number
+  purchasedMinor:number
+  returnedMinor:number
+  netMinor:number
+  sentMinor:number
+  refundedMinor:number
+  returnCount:number
+  paymentCount:number
+  refundCount:number
+}
+export interface PurchaseHistoryLine extends PricedPurchaseLine {
+  itemId:number
+  movementId:number
+  returnedQuantityScaled:number
+  remainingQuantityScaled:number
+  returnedMinor:number
+}
+export interface PurchaseDetail extends PurchaseSummary {
+  lines:readonly PurchaseHistoryLine[]
+}
+export interface PurchasePaymentEntry extends PurchasePayment {
+  id:number
+  purchaseId:number
+  employeeId:number
+  direction:'payment'|'refund'
+  createdAt:string
+}
