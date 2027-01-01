@@ -1,3 +1,5 @@
+import { recordPayments } from './purchasePayments.ts'
+import type { PayPurchaseInput, PurchasePayment, PurchaseSettlement } from '../../shared/purchases'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { insertPurchase } from './purchaseInvoice.ts'
 import { priceInvoice } from './invoicePricing.ts'
@@ -28,6 +30,25 @@ const positive = (n: unknown): n is number => natural(n) && n > 0
 function text(value: unknown, max: number): value is string {
   return typeof value === 'string' && value.length <= max*2 && value.trim() === value &&
     !/[\p{Cc}\p{Cs}\p{Cf}]/u.test(value) && /[^\s\p{M}]/u.test(value) && [...value].length <= max
+}
+
+function copyPayments(input: readonly PurchasePayment[], initial: boolean): PurchasePayment[] {
+  check(!isProxy(input) && Array.isArray(input) && Object.getPrototypeOf(input) === Array.prototype &&
+    (initial || input.length > 0) && input.length <= 10 &&
+    Reflect.ownKeys(input).length === input.length+1,'INVALID_PAYMENT')
+  const copied: PurchasePayment[] = []
+  for (let i=0; i<input.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(input,i)
+    check(d?.enumerable && 'value' in d,'INVALID_PAYMENT')
+    const payment: PurchasePayment = d.value
+    try { exact(payment,['method','amountMinor','reference']) }
+    catch { throw new DraftError('INVALID_PAYMENT') }
+    const {method,amountMinor,reference} = payment
+    check(['cash','card','transfer','wallet'].includes(method) && positive(amountMinor) &&
+      (reference === null || text(reference,100)),'INVALID_PAYMENT')
+    copied.push({method,amountMinor,reference})
+  }
+  return copied
 }
 
 function copyDraft(input: PurchaseDraft, adding: boolean): PurchaseDraft {
@@ -207,12 +228,21 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
   function postPurchase(input: PostPurchaseInput): PurchaseResult<PostedPurchase> {
     return transact(arguments.length,true,actorId=>{
       exact(input,['draft','expected','payments'])
-      const {payments,expected} = input
-      check(!isProxy(payments) && Array.isArray(payments) && Object.getPrototypeOf(payments) === Array.prototype &&
-        payments.length === 0 && Reflect.ownKeys(payments).length === 1,'INVALID_PAYMENT')
+      const payments = copyPayments(input.payments,true)
       const quote = calculate(input.draft)
-      checkQuote(expected,quote)
-      const result = insertPurchase(db,quote,actorId)
+      checkQuote(input.expected,quote)
+      const result = insertPurchase(db,quote,actorId,payments)
+      if (!result.ok) throw new DraftError(result.code)
+      return result.data
+    })
+  }
+  function payPurchase(input: PayPurchaseInput): PurchaseResult<PurchaseSettlement> {
+    return transact(arguments.length,true,actorId=>{
+      exact(input,['purchaseId','expectedBalanceMinor','payments'])
+      const {purchaseId,expectedBalanceMinor} = input
+      check(positive(purchaseId) && positive(expectedBalanceMinor))
+      const payments = copyPayments(input.payments,false)
+      const result = recordPayments(db,actorId,purchaseId,expectedBalanceMinor,payments,false)
       if (!result.ok) throw new DraftError(result.code)
       return result.data
     })
@@ -231,5 +261,5 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Permissi
       return next
     })
   }
-  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase})
+  return Object.freeze({resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase,payPurchase})
 }

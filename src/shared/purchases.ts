@@ -55,14 +55,26 @@ export interface PurchaseQuote extends Omit<ResolvedPurchaseDraft, 'lines'> {
   totalMinor: number
 }
 
+export interface PurchasePayment {
+  method: 'cash' | 'card' | 'transfer' | 'wallet'
+  amountMinor: number
+  reference: string | null
+}
+export interface PayPurchaseInput {
+  purchaseId: number
+  expectedBalanceMinor: number
+  payments: readonly PurchasePayment[]
+}
 export interface PostPurchaseInput {
   draft: PurchaseDraft
   expected: PurchaseQuote
-  payments: readonly [] // Only unpaid posting until the supplier payment step.
+  payments: readonly PurchasePayment[]
 }
-export interface PostedPurchase extends PurchaseQuote {
+export interface PurchaseSettlement {
   purchaseId: number
-  invoiceNo: string
   paidMinor: number
   balanceMinor: number
+}
+export interface PostedPurchase extends PurchaseQuote, PurchaseSettlement {
+  invoiceNo: string
 }

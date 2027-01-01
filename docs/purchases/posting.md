@@ -27,8 +27,7 @@ if (reviewed.ok) {
 Use a Pro administrator or manager with the existing purchase, supplier,
 balance and cost grants. Never send an employee ID or internal invoice number.
 An empty payments array records the full net amount as payable. A zero-total
-invoice has zero balance. Nonempty payments return INVALID_PAYMENT until
-Step 6.10.5. No payment is silently ignored.
+invoice has zero balance. Step 6.10.5 adds initial and later payments. See [payments.md](payments.md).
 
 ## Numbers and duplicates
 

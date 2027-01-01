@@ -1,5 +1,6 @@
+import { recordPayments } from './purchasePayments.ts'
 import type { DatabaseSync } from 'node:sqlite'
-import type { PostedPurchase, PurchaseQuote, PurchaseResult } from '../../shared/purchases'
+import type { PostedPurchase, PurchasePayment, PurchaseQuote, PurchaseResult } from '../../shared/purchases'
 
 const safe = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -39,7 +40,8 @@ function allocate(db: DatabaseSync) {
 }
 
 // Internal only. The caller owns BEGIN IMMEDIATE and must roll back every failure.
-export function insertPurchase(db: DatabaseSync, q: PurchaseQuote, actorId: number): PurchaseResult<PostedPurchase> {
+export function insertPurchase(db: DatabaseSync, q: PurchaseQuote, actorId: number,
+  payments: readonly PurchasePayment[]): PurchaseResult<PostedPurchase> {
   const failed = {ok:false,code:'FAILED'} as const
   if (!db.isTransaction || !q.lines.length) return failed
   const stock = db.prepare('SELECT quantity_scaled AS qty FROM inventory_balances WHERE variant_id=?')
@@ -71,7 +73,9 @@ export function insertPurchase(db: DatabaseSync, q: PurchaseQuote, actorId: numb
     if (!safe(row?.id) || !row.id || row.total_minor !== line.totalMinor) return failed
   }
 
-  // Verify the final state after all line triggers, before the caller commits.
+  const settlement = recordPayments(db,actorId,purchaseId,q.totalMinor,payments,true)
+  if (!settlement.ok) return settlement
+  // Verify the final state after all line and payment triggers.
   for (const [id,qty] of expectedStock) if (stock.get(id)?.qty !== qty) return failed
   const saved = db.prepare(`SELECT p.user_id,p.supplier_id,p.supplier_name,p.supplier_invoice_no,
       p.invoice_no,b.net_minor,b.paid_minor,b.balance_minor,
@@ -82,11 +86,7 @@ export function insertPurchase(db: DatabaseSync, q: PurchaseQuote, actorId: numb
       saved.supplier_name !== q.supplierName || saved.supplier_invoice_no !== q.supplierInvoiceNo ||
       saved.invoice_no !== invoiceNo || saved.line_count !== q.lines.length ||
       saved.next_number !== following || saved.net_minor !== q.totalMinor ||
-      saved.paid_minor !== 0 || saved.balance_minor !== q.totalMinor) return failed
-  // Positive debts and pending refunds must remain separately representable.
-  const account = db.prepare(`SELECT sum(max(balance_minor,0)) <= ? AND
-    sum(max(-balance_minor,0)) <= ? AS within_limits FROM purchase_balances WHERE supplier_id=?`)
-    .get(Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER,q.supplierId)
-  if (account?.within_limits !== 1) return {ok:false,code:'AMOUNT_OVERFLOW'}
-  return {ok:true,data:{...q,purchaseId,invoiceNo,paidMinor:0,balanceMinor:q.totalMinor}}
+      saved.paid_minor !== settlement.data.paidMinor ||
+      saved.balance_minor !== settlement.data.balanceMinor) return failed
+  return {ok:true,data:{...q,invoiceNo,...settlement.data}}
 }
