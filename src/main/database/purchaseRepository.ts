@@ -153,7 +153,7 @@ function checkQuote(expected: PurchaseQuote, current: PurchaseQuote) {
   }
 }
 
-export function createPurchaseRepository(db: DatabaseSync, permissions: PermissionService) {
+export function createPurchaseRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
   function transact<T>(count: number, write: boolean, run: (actorId:number)=>T): PurchaseResult<T> {
     function authorize() {
       try {

@@ -141,3 +141,16 @@ export interface PurchasePaymentEntry extends PurchasePayment {
   direction:'payment'|'refund'
   createdAt:string
 }
+
+// Contract for the future renderer bridge. Authentication stays in main.
+export interface PurchaseBridge {
+  resolveVariant(source: PurchaseSource): Promise<PurchaseResult<PurchaseSelection>>
+  addPurchaseItem(input: AddPurchaseItem): Promise<PurchaseResult<PurchaseDraft>>
+  validateDraft(draft: PurchaseDraft): Promise<PurchaseResult<ResolvedPurchaseDraft>>
+  quotePurchase(draft: PurchaseDraft): Promise<PurchaseResult<PurchaseQuote>>
+  postPurchase(input: PostPurchaseInput): Promise<PurchaseResult<PostedPurchase>>
+  payPurchase(input: PayPurchaseInput): Promise<PurchaseResult<PurchaseSettlement>>
+  getPurchase(key: PurchaseKey): Promise<PurchaseResult<PurchaseDetail>>
+  listPurchases(filter?: PurchaseHistoryFilter): Promise<PurchaseResult<PurchasePage<PurchaseSummary>>>
+  listPurchasePayments(filter: PurchasePaymentFilter): Promise<PurchaseResult<PurchasePage<PurchasePaymentEntry>>>
+}
