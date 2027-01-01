@@ -53,3 +53,18 @@ export interface PurchaseReturnQuote {
   pendingMinor: number
   balanceAfter: number
 }
+
+export interface PostPurchaseReturn extends PurchaseReturnDraft {
+  expected: PurchaseReturnQuote
+  reason: string
+  refunds: readonly [] // Pending only until receipt recording is enabled.
+}
+
+export interface PostedPurchaseReturn {
+  purchaseId: number
+  returnItemIds: readonly number[]
+  movementIds: readonly number[]
+  refundIds: readonly number[]
+  balanceMinor: number
+  pendingMinor: number
+}

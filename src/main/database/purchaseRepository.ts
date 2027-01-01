@@ -1,5 +1,5 @@
 import { readReturnInvoice } from './purchaseReturnInvoice.ts'
-import type { PurchaseReturnDraft, PurchaseReturnQuote, PurchaseReturnQuoteLine, ReturnInvoiceSearch } from '../../shared/purchaseReturns'
+import type { PostPurchaseReturn, PostedPurchaseReturn, PurchaseReturnDraft, PurchaseReturnQuote, PurchaseReturnQuoteLine, ReturnInvoiceSearch } from '../../shared/purchaseReturns'
 import { PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
 import type { PurchaseHistoryFilter, PurchaseKey, PurchasePaymentFilter } from '../../shared/purchases'
 import { recordPayments } from './purchasePayments.ts'
@@ -135,11 +135,11 @@ function validate(db: DatabaseSync, draft: PurchaseDraft): ResolvedPurchaseDraft
 }
 
 // Compare only plain data fields. Never call accessors or write caller-supplied snapshots.
-function checkQuote(expected: PurchaseQuote, current: PurchaseQuote) {
+function checkQuote(expected: PurchaseQuote | PurchaseReturnQuote, current: PurchaseQuote | PurchaseReturnQuote) {
   exact(expected,Object.keys(current))
   const {lines,...amounts} = current
-  for (const key of Object.keys(amounts) as (keyof typeof amounts)[]) {
-    check(expected[key] === amounts[key],'STALE_RECORD')
+  for (const key of Object.keys(amounts)) {
+    check(Reflect.get(expected,key) === Reflect.get(amounts,key),'STALE_RECORD')
   }
   const supplied = expected.lines
   check(!isProxy(supplied) && Array.isArray(supplied) && Object.getPrototypeOf(supplied) === Array.prototype &&
@@ -312,7 +312,7 @@ function returnSelection(input: PurchaseReturnDraft) {
 
 // Read through the caller's transaction so posting can later repeat the quote
 // under BEGIN IMMEDIATE. No amount or prior return count comes from the client.
-function calculatePurchaseReturn(db: DatabaseSync, input: PurchaseReturnDraft): PurchaseReturnQuote {
+function calculatePurchaseReturn(db: DatabaseSync, input: PurchaseReturnDraft) {
   const picks = returnSelection(input)
   const invoice = readReturnInvoice(db,{purchaseId:input.purchaseId})
   const lines: PurchaseReturnQuoteLine[] = []
@@ -356,8 +356,64 @@ function calculatePurchaseReturn(db: DatabaseSync, input: PurchaseReturnDraft): 
   const pendingMinor = Math.max(0,-balanceAfter)
   check(Number.isSafeInteger(balanceAfter) && pendingMinor === invoice.pendingRefundMinor + newRefundMinor &&
     pendingMinor <= invoice.paidMinor,'FAILED')
-  return {purchaseId:invoice.purchaseId,balanceBefore,lines,grossMinor,discountMinor,creditMinor,
+  const quote: PurchaseReturnQuote = {purchaseId:invoice.purchaseId,balanceBefore,lines,grossMinor,discountMinor,creditMinor,
     remainingMinor:invoice.netMinor-creditMinor,debtReductionMinor,newRefundMinor,pendingMinor,balanceAfter}
+  return {invoice,quote}
+}
+
+
+// Called only inside purchaseTransaction's writer lock. All monetary values,
+// identifiers and labels come from the verified invoice and freshly computed quote.
+function recordReturn(db: DatabaseSync, actorId: number, input: PostPurchaseReturn): PostedPurchaseReturn {
+  exact(input,['purchaseId','selection','expected','reason','refunds'])
+  const {purchaseId,selection,expected,reason,refunds} = input
+  check(typeof reason === 'string' && !/[\p{Cc}\p{Cs}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) &&
+    text(reason.trim(),500),'INVALID_REASON')
+  const notes = reason.trim()
+  check(!isProxy(refunds) && Array.isArray(refunds) && Object.getPrototypeOf(refunds) === Array.prototype &&
+    refunds.length === 0 && Reflect.ownKeys(refunds).length === 1,'INVALID_PAYMENT')
+  const {invoice,quote} = calculatePurchaseReturn(db,{purchaseId,selection})
+  checkQuote(expected,quote)
+
+  const movement = db.prepare(`INSERT INTO stock_movements
+    (variant_id,user_id,movement_type,quantity_change_scaled,notes)
+    VALUES(?,?,'supplier_return',?,?) RETURNING id`)
+  const item = db.prepare(`INSERT INTO purchase_items
+    (purchase_id,variant_id,movement_id,original_item_id,sku,item_name,unit_code,
+     quantity_scaled,unit_cost_minor,gross_minor,discount_minor)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id`)
+  const originals = new Map(invoice.lines.map(l => [l.itemId,l]))
+  const returnItemIds: number[] = [], movementIds: number[] = []
+  for (const line of quote.lines) {
+    const o = originals.get(line.itemId)
+    check(o,'FAILED')
+    const mid = movement.get(o.variantId,actorId,-line.quantityScaled,notes)?.id
+    check(positive(mid),'FAILED')
+    const id = item.get(purchaseId,o.variantId,mid,o.itemId,o.sku,o.itemName,o.unitCode,
+      line.quantityScaled,o.unitCostMinor,line.grossMinor,line.discountMinor)?.id
+    check(positive(id),'FAILED')
+    movementIds.push(mid)
+    returnItemIds.push(id)
+  }
+
+  const after = readReturnInvoice(db,{purchaseId})
+  check(after.balanceMinor === quote.balanceAfter && after.netMinor === quote.remainingMinor &&
+    after.returnCount === invoice.returnCount + quote.lines.length &&
+    after.paymentCount === invoice.paymentCount && after.refundCount === invoice.refundCount &&
+    after.pendingRefundMinor === quote.pendingMinor,'FAILED')
+  const current = new Map(after.lines.map(l => [l.itemId,l]))
+  const linked = db.prepare(`SELECT 1 FROM purchase_items i JOIN stock_movements m ON m.id=i.movement_id
+    WHERE i.id=? AND i.purchase_id=? AND i.original_item_id=? AND m.id=? AND m.user_id=? AND m.notes=?
+      AND i.quantity_scaled=? AND i.gross_minor=? AND i.discount_minor=?`)
+  for (const [index,line] of quote.lines.entries()) {
+    const old = originals.get(line.itemId), now = current.get(line.itemId)
+    check(old && now && now.stockScaled === old.stockScaled-line.quantityScaled &&
+      now.remainingQuantityScaled === line.remainingQuantityScaled && now.remainingMinor === line.remainingMinor &&
+      linked.get(returnItemIds[index],purchaseId,line.itemId,movementIds[index],actorId,notes,
+        line.quantityScaled,line.grossMinor,line.discountMinor),'FAILED')
+  }
+  return {purchaseId,returnItemIds,movementIds,refundIds:[],balanceMinor:after.balanceMinor,
+    pendingMinor:after.pendingRefundMinor}
 }
 
 export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
@@ -369,7 +425,10 @@ export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pi
     return transact(arguments.length, false, () => readPurchaseHistory(db, filter, true))
   }
   function quote(input: PurchaseReturnDraft) {
-    return transact(arguments.length, false, () => calculatePurchaseReturn(db,input))
+    return transact(arguments.length, false, () => calculatePurchaseReturn(db,input).quote)
   }
-  return Object.freeze({lookup, search, quote})
+  function post(input: PostPurchaseReturn) {
+    return transact(arguments.length, true, actorId => recordReturn(db,actorId,input))
+  }
+  return Object.freeze({lookup, search, quote, post})
 }
