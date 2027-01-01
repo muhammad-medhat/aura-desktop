@@ -1,7 +1,7 @@
 import { readReturnInvoice } from './purchaseReturnInvoice.ts'
-import type { ReceiveSupplierRefund, SupplierRefundReceipt, ReturnInvoice,
+import type { PurchaseEventKey, PurchaseEventFilter, ReceiveSupplierRefund, SupplierRefundReceipt, ReturnInvoice,
   PostPurchaseReturn, PostedPurchaseReturn, PurchaseReturnDraft, PurchaseReturnQuote, PurchaseReturnQuoteLine, ReturnInvoiceSearch } from '../../shared/purchaseReturns'
-import { PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
+import { readPurchaseEvent, readPurchaseEvents, PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
 import type { PurchaseHistoryFilter, PurchaseKey, PurchasePaymentFilter } from '../../shared/purchases'
 import { recordPayments } from './purchasePayments.ts'
 import type { PayPurchaseInput, PurchasePayment, PurchaseSettlement } from '../../shared/purchases'
@@ -483,5 +483,11 @@ export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pi
       return collectRefunds(db,actorId,invoice,parts)
     })
   }
-  return Object.freeze({lookup, search, quote, post, receive})
+  function history(filter: PurchaseEventFilter = {}) {
+    return transact(Math.max(1,arguments.length), false, () => readPurchaseEvents(db,filter))
+  }
+  function detail(key: PurchaseEventKey) {
+    return transact(arguments.length, false, () => readPurchaseEvent(db,key))
+  }
+  return Object.freeze({lookup, search, quote, post, receive, history, detail})
 }

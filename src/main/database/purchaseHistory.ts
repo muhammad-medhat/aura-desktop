@@ -1,3 +1,4 @@
+import type { PurchaseEvent, PurchaseEventFilter, PurchaseEventKey, PurchaseEventPage } from '../../shared/purchaseReturns'
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import { isUnitPrecision } from '../../shared/unitQuantity.ts'
@@ -240,4 +241,104 @@ export function readPurchasePayments(db:DatabaseSync,input:PurchasePaymentFilter
     items.push(p)
   })
   return page(items,range,p=>p.id)
+}
+
+// IDs are local to each ledger. Keep the two event streams disjoint even
+// when a split receipt and multiple return lines share the same second.
+const eventRows = `WITH events AS (
+  SELECT 'return' kind,i.id,i.purchase_id,m.user_id,m.created_at
+  FROM purchase_items i LEFT JOIN stock_movements m ON m.id=i.movement_id
+  WHERE i.original_item_id IS NOT NULL
+  UNION ALL
+  SELECT 'refund',id,purchase_id,user_id,created_at FROM supplier_payments WHERE direction='refund'
+) SELECT e.*,u.display_name FROM events e
+  LEFT JOIN purchases p ON p.id=e.purchase_id LEFT JOIN users u ON u.id=e.user_id`
+
+function eventKind(value:unknown) {
+  return value==='return' || value==='refund'
+}
+
+function eventReader(db:DatabaseSync) {
+  const invoiceHeader=db.prepare(header+' WHERE p.id=?')
+  const read=reader(db)
+  const invoices=new Map<number,PurchaseDetail>()
+  const returned=db.prepare(`SELECT i.*,m.notes FROM purchase_items i
+    JOIN stock_movements m ON m.id=i.movement_id WHERE i.id=? AND i.purchase_id=?`)
+  const receipt=db.prepare(`SELECT * FROM supplier_payments
+    WHERE id=? AND purchase_id=? AND direction='refund'`)
+  return (row:Row):PurchaseEvent=>{
+    const {kind,id,purchase_id:purchaseId,user_id:employeeId,display_name:employeeName,created_at:createdAt}=row
+    verify(positive(id) && positive(purchaseId) && positive(employeeId) &&
+      label(employeeName) && stamp(createdAt) && eventKind(kind))
+    let invoice=invoices.get(purchaseId)
+    if (!invoice) {
+      const h=invoiceHeader.get(purchaseId)
+      verify(h)
+      invoice=read(h)
+      invoices.set(purchaseId,invoice)
+    }
+    const {invoiceNo,supplierInvoiceNo,supplierId,supplierName,returnedMinor,refundedMinor,balanceMinor}=invoice
+    const base={id,createdAt,employeeId,employeeName,purchaseId,invoiceNo,supplierInvoiceNo,
+      supplierId,supplierName,invoiceReturnedMinor:returnedMinor,invoiceRefundedMinor:refundedMinor,
+      invoiceBalanceMinor:balanceMinor,invoicePendingMinor:Math.max(0,-balanceMinor)}
+    if (kind==='refund') {
+      const entry=receipt.get(id,purchaseId)
+      verify(entry)
+      const {method,amountMinor,reference}=payment({...entry,employee:employeeId})
+      return {...base,kind,method,amountMinor,reference}
+    }
+    const item=returned.get(id,purchaseId)
+    verify(item && positive(item.movement_id) && (item.notes===null || label(item.notes)))
+    const source=invoice.lines.find(line=>line.itemId===item.original_item_id)
+    verify(source)
+    const {itemId,variantId,sku,itemName,unitCode,decimalPlaces,unitCostMinor}=source
+    return {...base,kind:'return',originalItemId:itemId,movementId:item.movement_id,reason:item.notes,
+      variantId,sku,itemName,unitCode,decimalPlaces,unitCostMinor,quantityScaled:amount(item.quantity_scaled),
+      grossMinor:amount(item.gross_minor),discountMinor:amount(item.discount_minor),totalMinor:amount(item.total_minor)}
+  }
+}
+
+export function readPurchaseEvent(db:DatabaseSync,key:PurchaseEventKey):PurchaseEvent {
+  record(key,['kind','id'],['kind','id'])
+  valid(eventKind(key.kind) && positive(key.id))
+  const row=db.prepare(eventRows+' WHERE e.kind=? AND e.id=?').get(key.kind,key.id)
+  if (!row) throw new PurchaseReadError('NOT_FOUND')
+  return eventReader(db)(row)
+}
+
+export function readPurchaseEvents(db:DatabaseSync,input:PurchaseEventFilter):PurchaseEventPage {
+  record(input,['kind','purchaseId','supplierId','employeeId','from','to','limit','cursor'])
+  const {kind,purchaseId,supplierId,employeeId,from,to,limit=25,cursor}=
+    Object.assign(Object.create(null) as PurchaseEventFilter,input)
+  valid(kind===undefined || eventKind(kind))
+  valid(positive(limit) && limit<=100 && (from===undefined || day(from)) &&
+    (to===undefined || day(to)) && (!from || !to || from<=to))
+  const where:string[]=[],args:(string|number)[]=[]
+  for (const [field,value] of [['e.purchase_id',purchaseId],['p.supplier_id',supplierId],
+    ['e.user_id',employeeId]] as const) {
+    if (value!==undefined) {
+      valid(positive(value))
+      where.push(field+'=?')
+      args.push(value)
+    }
+  }
+  const scope=JSON.stringify(['purchase-events',kind,purchaseId,supplierId,employeeId,from,to])
+  if (kind) { where.push('e.kind=?'); args.push(kind) }
+  if (from) { where.push('e.created_at>=?'); args.push(from+' 00:00:00') }
+  if (to) { where.push('e.created_at<=?'); args.push(to+' 23:59:59') }
+  if (cursor!==undefined) {
+    const keys=['kind','id','createdAt','scope']
+    record(cursor,keys,keys)
+    valid(cursor.scope===scope && eventKind(cursor.kind) && (!kind || kind===cursor.kind) &&
+      positive(cursor.id) && stamp(cursor.createdAt))
+    where.push('(e.created_at,e.kind,e.id)<(?,?,?)')
+    args.push(cursor.createdAt,cursor.kind,cursor.id)
+  }
+  const sql=eventRows+(where.length?' WHERE '+where.join(' AND '):'')+
+    ' ORDER BY e.created_at DESC,e.kind DESC,e.id DESC LIMIT ?'
+  const rows=db.prepare(sql).all(...args,limit+1)
+  const more=rows.length>limit
+  const items=rows.slice(0,limit).map(eventReader(db))
+  const last=items[items.length-1]
+  return {items,more,nextCursor:more?{scope,kind:last.kind,id:last.id,createdAt:last.createdAt}:null}
 }
