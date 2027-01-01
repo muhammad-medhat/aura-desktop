@@ -20,3 +20,36 @@ export interface ReturnInvoice extends PurchaseDetail {
   outstandingMinor: number
   lines: readonly ReturnInvoiceLine[]
 }
+
+export interface PurchaseReturnPick {
+  itemId: number
+  quantityScaled: number
+}
+
+export interface PurchaseReturnDraft {
+  purchaseId: number
+  selection: {mode:'full'} | {mode:'partial', lines:readonly PurchaseReturnPick[]}
+}
+
+export interface PurchaseReturnQuoteLine extends PurchaseReturnPick {
+  previousScaled: number
+  grossMinor: number
+  discountMinor: number
+  netMinor: number
+  remainingQuantityScaled: number
+  remainingMinor: number
+}
+
+export interface PurchaseReturnQuote {
+  purchaseId: number
+  balanceBefore: number
+  lines: readonly PurchaseReturnQuoteLine[]
+  grossMinor: number
+  discountMinor: number
+  creditMinor: number
+  remainingMinor: number
+  debtReductionMinor: number
+  newRefundMinor: number
+  pendingMinor: number
+  balanceAfter: number
+}

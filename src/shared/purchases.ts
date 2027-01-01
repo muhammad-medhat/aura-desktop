@@ -39,7 +39,7 @@ export interface ResolvedPurchaseDraft extends Omit<PurchaseDraft, 'lines'> {
   supplierName: string
   lines: readonly ResolvedPurchaseLine[]
 }
-export type PurchaseError = OperationError | 'INVALID_QUANTITY' | 'DUPLICATE_VARIANT' |
+export type PurchaseError = OperationError | 'INVALID_RETURN' | 'INSUFFICIENT_STOCK' | 'INVALID_QUANTITY' | 'DUPLICATE_VARIANT' |
   'INVALID_DISCOUNT' | 'DUPLICATE_INVOICE' | 'AMOUNT_OVERFLOW' | 'INVALID_INVOICE_SETTINGS' | 'INVALID_PAYMENT'
 export type PurchaseResult<T> = OperationResult<T, PurchaseError>
 

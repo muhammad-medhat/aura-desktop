@@ -1,5 +1,5 @@
 import { readReturnInvoice } from './purchaseReturnInvoice.ts'
-import type { ReturnInvoiceSearch } from '../../shared/purchaseReturns'
+import type { PurchaseReturnDraft, PurchaseReturnQuote, PurchaseReturnQuoteLine, ReturnInvoiceSearch } from '../../shared/purchaseReturns'
 import { PurchaseReadError, readPurchase, readPurchaseHistory, readPurchasePayments } from './purchaseHistory.ts'
 import type { PurchaseHistoryFilter, PurchaseKey, PurchasePaymentFilter } from '../../shared/purchases'
 import { recordPayments } from './purchasePayments.ts'
@@ -282,6 +282,84 @@ export function createPurchaseRepository(db: DatabaseSync, permissions: Pick<Per
   return Object.freeze({getPurchase,listPurchases,listPurchasePayments,resolveVariant,validateDraft,addPurchaseItem,quotePurchase,postPurchase,payPurchase})
 }
 
+// Validate data descriptors before reading untrusted properties. Copy into an
+// item map so repeated lines cannot spend the same quantity twice.
+function returnSelection(input: PurchaseReturnDraft) {
+  exact(input, ['purchaseId','selection'])
+  check(positive(input.purchaseId))
+  const s = input.selection
+  check(s && typeof s === 'object' && !isProxy(s))
+  const mode = Object.getOwnPropertyDescriptor(s,'mode')?.value
+  exact(s, mode === 'full' ? ['mode'] : ['mode','lines'])
+  if (s.mode === 'full') return null
+  check(s.mode === 'partial')
+  const lines = s.lines
+  check(!isProxy(lines) && Array.isArray(lines) && Object.getPrototypeOf(lines) === Array.prototype &&
+    lines.length > 0 && lines.length <= 100 && Reflect.ownKeys(lines).length === lines.length + 1)
+  const picks = new Map<number,number>()
+  for (let i=0; i<lines.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(lines,i)
+    check(d?.enumerable && 'value' in d)
+    exact(d.value, ['itemId','quantityScaled'])
+    const {itemId,quantityScaled} = d.value
+    check(positive(itemId))
+    check(positive(quantityScaled),'INVALID_QUANTITY')
+    check(!picks.has(itemId),'INVALID_RETURN')
+    picks.set(itemId,quantityScaled)
+  }
+  return picks
+}
+
+// Read through the caller's transaction so posting can later repeat the quote
+// under BEGIN IMMEDIATE. No amount or prior return count comes from the client.
+function calculatePurchaseReturn(db: DatabaseSync, input: PurchaseReturnDraft): PurchaseReturnQuote {
+  const picks = returnSelection(input)
+  const invoice = readReturnInvoice(db,{purchaseId:input.purchaseId})
+  const lines: PurchaseReturnQuoteLine[] = []
+  let grossMinor = 0, discountMinor = 0, creditMinor = 0
+  for (const line of invoice.lines) {
+    const {itemId, returnedQuantityScaled:previousScaled} = line
+    const quantityScaled = picks ? picks.get(itemId) : line.remainingQuantityScaled
+    if (!quantityScaled) continue
+    check(quantityScaled <= line.remainingQuantityScaled,'INVALID_QUANTITY')
+    check(quantityScaled <= line.stockScaled,'INSUFFICIENT_STOCK')
+
+    // Match check_purchase_return_line in migration 007 exactly. Round
+    // cumulative net and discount separately, then take their differences.
+    const total = BigInt(line.quantityScaled)
+    const before = BigInt(previousScaled)
+    const after = before + BigInt(quantityScaled)
+    const half = total / 2n
+    check(BigInt(line.grossMinor)*after + half <= 9223372036854775807n,'AMOUNT_OVERFLOW')
+    const delta = (amount:number) => {
+      const n = BigInt(amount)
+      return Number((n*after + half)/total - (n*before + half)/total)
+    }
+    const discount = delta(line.discountMinor)
+    const net = delta(line.totalMinor)
+    const gross = net + discount
+    check(net <= line.remainingMinor,'FAILED')
+    lines.push({itemId,quantityScaled,previousScaled,grossMinor:gross,discountMinor:discount,
+      netMinor:net,remainingMinor:line.remainingMinor-net,
+      remainingQuantityScaled:line.remainingQuantityScaled-quantityScaled})
+    grossMinor += gross
+    discountMinor += discount
+    creditMinor += net
+  }
+  check(lines.length && (!picks || lines.length === picks.size),'INVALID_RETURN')
+  check(natural(grossMinor) && natural(discountMinor) && natural(creditMinor) &&
+    grossMinor-discountMinor === creditMinor && creditMinor <= invoice.netMinor,'AMOUNT_OVERFLOW')
+  const balanceBefore = invoice.balanceMinor
+  const balanceAfter = balanceBefore - creditMinor
+  const debtReductionMinor = Math.min(invoice.outstandingMinor,creditMinor)
+  const newRefundMinor = creditMinor - debtReductionMinor
+  const pendingMinor = Math.max(0,-balanceAfter)
+  check(Number.isSafeInteger(balanceAfter) && pendingMinor === invoice.pendingRefundMinor + newRefundMinor &&
+    pendingMinor <= invoice.paidMinor,'FAILED')
+  return {purchaseId:invoice.purchaseId,balanceBefore,lines,grossMinor,discountMinor,creditMinor,
+    remainingMinor:invoice.netMinor-creditMinor,debtReductionMinor,newRefundMinor,pendingMinor,balanceAfter}
+}
+
 export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pick<PermissionService, 'requirePermission'>) {
   const transact = purchaseTransaction(db, permissions)
   function lookup(key: PurchaseKey) {
@@ -290,5 +368,8 @@ export function createPurchaseReturnRepository(db: DatabaseSync, permissions: Pi
   function search(filter: ReturnInvoiceSearch) {
     return transact(arguments.length, false, () => readPurchaseHistory(db, filter, true))
   }
-  return Object.freeze({lookup, search})
+  function quote(input: PurchaseReturnDraft) {
+    return transact(arguments.length, false, () => calculatePurchaseReturn(db,input))
+  }
+  return Object.freeze({lookup, search, quote})
 }
