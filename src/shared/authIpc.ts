@@ -41,6 +41,8 @@ export const permissionNames = Object.freeze([
   'purchases.return',
   'purchases.refund',
   'expenses.manage',
+  'expenses.financial',
+  'expenses.void',
   'reports.view',
   'reports.advanced',
   'language.change',

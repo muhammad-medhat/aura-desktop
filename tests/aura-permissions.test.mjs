@@ -18,7 +18,7 @@ const management = ['dashboard.full','products.manage','products.cost','categori
 const owner = ['settings.manage','users.manage','backup.manage']
 const pro = ['sales.credit','suppliers.manage','suppliers.balances','purchases.manage',
   'purchases.return','purchases.refund',
-  'expenses.manage','reports.advanced']
+  'expenses.manage','expenses.financial','expenses.void','reports.advanced']
 const all = [...basic,...management,...owner,...pro,'permissions.manage','audit.view']
 
 function fixture(role, edition, packaged=false) {

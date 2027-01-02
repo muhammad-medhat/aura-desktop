@@ -5,7 +5,8 @@ import type { PermissionService } from '../services/permissionService'
 import type { CatalogName } from '../../shared/catalog'
 import type { ExpenseSummary, ExpenseFilters, ExpenseTotals, ExpenseEmployee, ExpenseMethod,
   ExpensePage, ExpenseQuery, Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
-  VoidExpenseInput, RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
+  RecordExpenseInput, VoidExpenseInput, RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
+import { parseUnitQuantity, isUnitPrecision } from '../../shared/unitQuantity.ts'
 import { nameKey } from './contactSearch.ts'
 
 class ExpenseFailure extends Error {
@@ -65,9 +66,23 @@ function expenseText(value: unknown, max: number, code: ExpenseError = 'INVALID_
   return text
 }
 
-function expenseDraft(input: ExpenseDraft): ExpenseDraft {
-  fields(input,['categoryId','expenseDate','amountMinor','method','description','reference'])
-  const {categoryId,expenseDate,amountMinor,method,description,reference} = input
+function expenseDraft(db:DatabaseSync,input:RecordExpenseInput): ExpenseDraft {
+  check(input && typeof input==='object' && !isProxy(input))
+  const decimal=Object.hasOwn(input,'amount')
+  fields(input,['categoryId','expenseDate',decimal?'amount':'amountMinor','method','description','reference'])
+  const {categoryId,expenseDate,method,description,reference} = input
+  let amountMinor: number | null
+  if (decimal) {
+    const precision=db.prepare("SELECT value FROM settings WHERE key='currency.decimal_places'").get()?.value
+    check(typeof precision==='string' && /^[0-3]$/.test(precision),'FAILED')
+    const places=Number(precision)
+    check(isUnitPrecision(places),'FAILED')
+    check('amount' in input && typeof input.amount==='string','INVALID_AMOUNT')
+    amountMinor=parseUnitQuantity(input.amount,places)
+  } else {
+    check('amountMinor' in input)
+    amountMinor=input.amountMinor
+  }
   check(positive(categoryId))
   check(businessDate(expenseDate),'INVALID_DATE')
   check(positive(amountMinor),'INVALID_AMOUNT')
@@ -246,9 +261,15 @@ function readSummary(db:DatabaseSync,input:ExpenseFilters):ExpenseSummary {
 }
 
 export function createExpenseRepository(db:DatabaseSync, permissions:Pick<PermissionService,'requirePermission'>) {
-  function transact<T>(count:number, write:boolean, run:(actorId:number)=>T):ExpenseResult<T> {
+  function transact<T>(count:number, write:boolean, run:(actorId:number)=>T,
+    access:'manage'|'financial'|'void'='manage'):ExpenseResult<T> {
     function authorize() {
-      try { return permissions.requirePermission('expenses.manage') }
+      try {
+        const actor=permissions.requirePermission('expenses.manage')
+        if (access!=='manage') check(permissions.requirePermission('expenses.financial')===actor,'FORBIDDEN')
+        if (access==='void') check(permissions.requirePermission('expenses.void')===actor,'FORBIDDEN')
+        return actor
+      }
       catch { throw new ExpenseFailure('FORBIDDEN') }
     }
     try {
@@ -368,9 +389,9 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       return saved
     })
   }
-  function record(input: ExpenseDraft): ExpenseResult<Expense> {
+  function record(input: RecordExpenseInput): ExpenseResult<Expense> {
     return transact(arguments.length,true,actorId=>{
-      const draft = expenseDraft(input)
+      const draft = expenseDraft(db,input)
       const {categoryId,expenseDate,amountMinor,method,description,reference} = draft
       // Recheck the selected category after BEGIN IMMEDIATE, even for old drafts.
       const category = readCategory(categoryId)
@@ -400,7 +421,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
     return decodeExpense(row)
   }
   function get(id:number):ExpenseResult<Expense> {
-    return transact(arguments.length,false,()=>readExpense(id))
+    return transact(arguments.length,false,()=>readExpense(id),'financial')
   }
 
   // The daily totals view excludes voids. Reconcile the affected group using
@@ -436,13 +457,13 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
         isDeepStrictEqual({...saved,voidInfo:null},original) &&
         postedTotal(original)===expectedTotal,'FAILED')
       return saved
-    })
+    },'void')
   }
   function history(filter:ExpenseQuery={}):ExpenseResult<ExpensePage> {
-    return transact(Math.max(1,arguments.length),false,()=>readHistory(db,filter))
+    return transact(Math.max(1,arguments.length),false,()=>readHistory(db,filter),'financial')
   }
   function summarize(filter:ExpenseFilters={}):ExpenseResult<ExpenseSummary> {
-    return transact(Math.max(1,arguments.length),false,()=>readSummary(db,filter))
+    return transact(Math.max(1,arguments.length),false,()=>readSummary(db,filter),'financial')
   }
   return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record,get,history,voidExpense,summarize})
 }

@@ -40,6 +40,8 @@ const rules = {
   'purchases.return': ['purchases', management],
   'purchases.refund': ['purchases', management],
   'expenses.manage': ['expenses', management],
+  'expenses.financial': ['expenses', management],
+  'expenses.void': ['expenses', management],
   'reports.view': ['reports', management],
   'reports.advanced': ['advancedReports', management],
   'language.change': ['languages', staff],

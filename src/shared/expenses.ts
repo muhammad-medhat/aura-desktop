@@ -26,6 +26,9 @@ export interface ExpenseDraft {
   description: string
   reference: string | null
 }
+// Supply exactly one amount representation. Stored and returned amounts are minor units.
+export type RecordExpenseInput = ExpenseDraft | (Omit<ExpenseDraft,'amountMinor'> & {amount:string})
+
 export interface ExpenseEmployee {
   id: number
   displayName: string
