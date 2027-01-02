@@ -36,3 +36,29 @@ export interface Expense extends ExpenseDraft {
   createdAt: string // SQLite UTC
   voidInfo: {by:ExpenseEmployee, at:string, reason:string} | null
 }
+
+export interface ExpenseFilters {
+  search?: string
+  categoryId?: number
+  employeeId?: number
+  method?: ExpenseMethod
+  from?: string
+  to?: string
+}
+export interface ExpenseCursor {
+  date: string
+  id: number
+  maxId: number
+  scope: string
+}
+export interface ExpenseQuery extends ExpenseFilters {
+  status?: 'active' | 'posted' | 'voided' | 'all'
+  order?: 'asc' | 'desc'
+  limit?: number
+  cursor?: ExpenseCursor
+}
+export interface ExpensePage {
+  items: readonly Expense[]
+  more: boolean
+  nextCursor: ExpenseCursor | null
+}

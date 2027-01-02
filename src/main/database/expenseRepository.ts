@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
 import type { CatalogName } from '../../shared/catalog'
-import type { Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
+import type { ExpensePage, ExpenseQuery, Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
   RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
 import { nameKey } from './contactSearch.ts'
 
@@ -74,6 +74,103 @@ function expenseDraft(input: ExpenseDraft): ExpenseDraft {
     reference:reference === null ? null : expenseText(reference,100)}
 }
 
+const expenseSelect = `SELECT e.*, c.id AS joined_category, c.name_ar, c.name_en,
+    c.is_active, c.created_at AS category_created, u.display_name AS author,
+    v.display_name AS void_author
+  FROM expenses e
+  LEFT JOIN expense_categories c ON c.id=e.category_id
+  LEFT JOIN users u ON u.id=e.user_id
+  LEFT JOIN users v ON v.id=e.voided_by`
+
+function timestamp(value:unknown):value is string {
+  return typeof value === 'string' && businessDate(value.slice(0,10)) &&
+    /^ (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(value.slice(10))
+}
+function storedLabel(value:unknown):value is string {
+  return typeof value === 'string' && !!value.trim() && !/[\p{Cc}\p{Cs}]/u.test(value)
+}
+function decodeExpense(row:Record<string,SQLOutputValue>):Expense {
+  const {id,category_id:categoryId,expense_date:expenseDate,amount_minor:amountMinor,
+    method,description,reference,user_id:userId,author,created_at:createdAt,
+    voided_at:at,voided_by:by,void_author:voidName,void_reason:reason} = row
+  check(positive(id) && positive(categoryId) && row.joined_category === categoryId &&
+    businessDate(expenseDate) && timestamp(createdAt) && positive(amountMinor) &&
+    (method==='cash' || method==='card' || method==='transfer' || method==='wallet') &&
+    storedLabel(description) && (reference===null || storedLabel(reference)) &&
+    positive(userId) && storedLabel(author),'FAILED')
+  const category=decode({id:categoryId,name_ar:row.name_ar,name_en:row.name_en,
+    is_active:row.is_active,created_at:row.category_created})
+  let voidInfo:Expense['voidInfo']=null
+  if (at!==null || by!==null || reason!==null) {
+    check(timestamp(at) && positive(by) && storedLabel(voidName) && storedLabel(reason),'FAILED')
+    voidInfo={at,reason,by:{id:by,displayName:voidName}}
+  }
+  return {id,categoryId,category,expenseDate,amountMinor,method,description,reference,
+    recordedBy:{id:userId,displayName:author},createdAt,voidInfo}
+}
+
+const registered = new WeakSet<DatabaseSync>()
+function searchKey(text:string) {
+  return nameKey(text).replace(/[٠-٩۰-۹]/g,d=>String(d.charCodeAt(0)&15))
+}
+function readHistory(db:DatabaseSync,input:ExpenseQuery):ExpensePage {
+  fields(input,['search','categoryId','employeeId','method','from','to','status','order','limit','cursor'],true)
+  const {search,categoryId,employeeId,method,from,to,status='posted',order='desc',limit=25,cursor} =
+    Object.assign(Object.create(null) as ExpenseQuery,input)
+  check(positive(limit) && limit<=100 && (order==='asc' || order==='desc'))
+  check(status==='posted' || status==='active' || status==='voided' || status==='all')
+  check((from===undefined || businessDate(from)) && (to===undefined || businessDate(to)) &&
+    (!from || !to || from<=to),'INVALID_DATE')
+  check(method===undefined || method==='cash' || method==='card' || method==='transfer' || method==='wallet','INVALID_METHOD')
+  check((categoryId===undefined || positive(categoryId)) && (employeeId===undefined || positive(employeeId)))
+  const key=search===undefined ? '' : searchKey(expenseText(search,120))
+  const state=status==='active'?'posted':status
+  const scope=JSON.stringify(['expenses',key,categoryId,employeeId,method,from,to,state,order])
+  const where:string[]=[],args:(number|string)[]=[]
+  // Freeze the upper ID on page one so newly backdated expenses cannot slip into a later page.
+  let maxId:number
+  if (cursor!==undefined) {
+    fields(cursor,['date','id','maxId','scope'])
+    check(cursor.scope===scope && positive(cursor.id) && positive(cursor.maxId) && cursor.id<=cursor.maxId &&
+      businessDate(cursor.date) && (!from || cursor.date>=from) && (!to || cursor.date<=to))
+    maxId=cursor.maxId
+    where.push('(e.expense_date,e.id) '+(order==='desc'?'<':'>')+' (?,?)')
+    args.push(cursor.date,cursor.id)
+  } else {
+    const high=db.prepare('SELECT max(id) AS id FROM expenses').get()?.id
+    if (high===null) return {items:[],more:false,nextCursor:null}
+    check(positive(high),'FAILED')
+    maxId=high
+  }
+  where.push('e.id<=?')
+  args.push(maxId)
+  if (state!=='all') where.push(state==='posted'?'e.voided_at IS NULL':'e.voided_at IS NOT NULL')
+  if (categoryId) {where.push('e.category_id=?');args.push(categoryId)}
+  if (employeeId) {where.push('e.user_id=?');args.push(employeeId)}
+  if (method) {where.push('e.method=?');args.push(method)}
+  if (from) {where.push('e.expense_date>=?');args.push(from)}
+  if (to) {where.push('e.expense_date<=?');args.push(to)}
+  if (key) {
+    if (!registered.has(db)) {
+      db.function('expense_search',{directOnly:true,deterministic:true},
+        v=>typeof v==='string'?searchKey(v):'')
+      registered.add(db)
+    }
+    const columns=['e.description','e.reference','c.name_ar','c.name_en','u.display_name',
+      'v.display_name','e.void_reason']
+    where.push('('+columns.map(c=>'instr(expense_search('+c+'),?)>0').join(' OR ')+')')
+    args.push(...columns.map(()=>key))
+  }
+  const direction=order==='desc'?'DESC':'ASC'
+  const sql=expenseSelect+' WHERE '+where.join(' AND ')+
+    ' ORDER BY e.expense_date '+direction+',e.id '+direction+' LIMIT ?'
+  const rows=db.prepare(sql).all(...args,limit+1)
+  const more=rows.length>limit
+  const items=rows.slice(0,limit).map(decodeExpense)
+  const last=items[items.length-1]
+  return {items,more,nextCursor:more?{date:last.expenseDate,id:last.id,maxId,scope}:null}
+}
+
 export function createExpenseRepository(db:DatabaseSync, permissions:Pick<PermissionService,'requirePermission'>) {
   function transact<T>(count:number, write:boolean, run:(actorId:number)=>T):ExpenseResult<T> {
     function authorize() {
@@ -119,7 +216,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
     }
   }
 
-  function get(id:number) {
+  function readCategory(id:number) {
     check(positive(id))
     const row = db.prepare('SELECT * FROM expense_categories WHERE id=?').get(id)
     check(row,'NOT_FOUND')
@@ -127,7 +224,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
   }
   function current(expected:ExpenseCategory) {
     fields(expected,['id','nameAr','nameEn','active','createdAt'])
-    const row = get(expected.id)
+    const row = readCategory(expected.id)
     check(row.nameAr === expected.nameAr && row.nameEn === expected.nameEn &&
       row.active === expected.active && row.createdAt === expected.createdAt,'STALE_RECORD')
     return row
@@ -154,7 +251,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
     })
   }
   function getCategory(id:number) {
-    return transact(arguments.length,false,()=>get(id))
+    return transact(arguments.length,false,()=>readCategory(id))
   }
   function createCategory(input:CatalogName) {
     return transact(arguments.length,true,()=>{
@@ -163,7 +260,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       const id=db.prepare('INSERT INTO expense_categories(name_ar,name_en) VALUES(?,?) RETURNING id')
         .get(next.nameAr,next.nameEn)?.id
       check(positive(id),'FAILED')
-      const saved=get(id)
+      const saved=readCategory(id)
       check(saved.active && saved.nameAr === next.nameAr && saved.nameEn === next.nameEn,'FAILED')
       return saved
     })
@@ -176,7 +273,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       const result=db.prepare('UPDATE expense_categories SET name_ar=?,name_en=? WHERE id=?')
         .run(next.nameAr,next.nameEn,row.id)
       check(result.changes === 1,'FAILED')
-      const saved=get(row.id)
+      const saved=readCategory(row.id)
       check(saved.nameAr === next.nameAr && saved.nameEn === next.nameEn &&
         saved.active === row.active && saved.createdAt === row.createdAt,'FAILED')
       return saved
@@ -191,7 +288,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       const result=db.prepare('UPDATE expense_categories SET is_active=? WHERE id=?')
         .run(Number(input.active),row.id)
       check(result.changes === 1,'FAILED')
-      const saved=get(row.id)
+      const saved=readCategory(row.id)
       check(saved.active === input.active && saved.createdAt === row.createdAt &&
         saved.nameAr === row.nameAr && saved.nameEn === row.nameEn,'FAILED')
       return saved
@@ -202,7 +299,7 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
       const draft = expenseDraft(input)
       const {categoryId,expenseDate,amountMinor,method,description,reference} = draft
       // Recheck the selected category after BEGIN IMMEDIATE, even for old drafts.
-      const category = get(categoryId)
+      const category = readCategory(categoryId)
       check(category.active,'INACTIVE')
       const inserted = db.prepare(`INSERT INTO expenses
         (category_id,user_id,expense_date,amount_minor,method,description,reference)
@@ -222,5 +319,16 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
         recordedBy:{id:actorId,displayName:row.display_name},voidInfo:null}
     })
   }
-  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record})
+  function get(id:number):ExpenseResult<Expense> {
+    return transact(arguments.length,false,()=>{
+      check(positive(id))
+      const row=db.prepare(expenseSelect+' WHERE e.id=?').get(id)
+      check(row,'NOT_FOUND')
+      return decodeExpense(row)
+    })
+  }
+  function history(filter:ExpenseQuery={}):ExpenseResult<ExpensePage> {
+    return transact(Math.max(1,arguments.length),false,()=>readHistory(db,filter))
+  }
+  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record,get,history})
 }
