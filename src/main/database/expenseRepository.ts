@@ -1,9 +1,10 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
 import type { CatalogName } from '../../shared/catalog'
 import type { ExpensePage, ExpenseQuery, Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
-  RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
+  VoidExpenseInput, RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
 import { nameKey } from './contactSearch.ts'
 
 class ExpenseFailure extends Error {
@@ -56,10 +57,10 @@ function businessDate(value: unknown): value is string {
   return Number.isFinite(day.valueOf()) && day.toISOString().slice(0,10) === value
 }
 
-function expenseText(value: unknown, max: number): string {
-  check(typeof value === 'string' && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value))
+function expenseText(value: unknown, max: number, code: ExpenseError = 'INVALID_INPUT'): string {
+  check(typeof value === 'string' && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value),code)
   const text = value.trim()
-  check(text.length <= 2*max && [...text].length <= max && /[^\s\p{M}ـ]/u.test(text))
+  check(text.length <= 2*max && [...text].length <= max && /[^\s\p{M}ـ]/u.test(text),code)
   return text
 }
 
@@ -319,16 +320,53 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
         recordedBy:{id:actorId,displayName:row.display_name},voidInfo:null}
     })
   }
+  function readExpense(id:number):Expense {
+    check(positive(id))
+    const row=db.prepare(expenseSelect+' WHERE e.id=?').get(id)
+    check(row,'NOT_FOUND')
+    return decodeExpense(row)
+  }
   function get(id:number):ExpenseResult<Expense> {
-    return transact(arguments.length,false,()=>{
-      check(positive(id))
-      const row=db.prepare(expenseSelect+' WHERE e.id=?').get(id)
-      check(row,'NOT_FOUND')
-      return decodeExpense(row)
+    return transact(arguments.length,false,()=>readExpense(id))
+  }
+
+  // The daily totals view excludes voids. Reconcile the affected group using
+  // exact integers, even when its original total exceeds JS safe precision.
+  function postedTotal(expense:Expense):bigint {
+    const amounts=db.prepare(`SELECT amount_minor FROM expenses
+      WHERE category_id=? AND expense_date=? AND method=? AND voided_at IS NULL`)
+    let total=0n
+    for (const row of amounts.iterate(expense.categoryId,expense.expenseDate,expense.method)) {
+      check(positive(row.amount_minor),'FAILED')
+      total+=BigInt(row.amount_minor)
+    }
+    return total
+  }
+  function voidExpense(input:VoidExpenseInput):ExpenseResult<Expense> {
+    return transact(arguments.length,true,actorId=>{
+      fields(input,['id','reason'])
+      const reason=expenseText(input.reason,500,'INVALID_REASON')
+      const original=readExpense(input.id)
+      check(original.voidInfo === null,'ALREADY_VOIDED')
+      const expectedTotal=postedTotal(original)-BigInt(original.amountMinor)
+
+      // BEGIN IMMEDIATE protects the first read. Never replace an earlier void
+      // or accept a caller-provided timestamp or employee identity.
+      const update=db.prepare(`UPDATE expenses
+        SET voided_by=?, voided_at=CURRENT_TIMESTAMP, void_reason=?
+        WHERE id=? AND voided_at IS NULL RETURNING voided_at`)
+        .get(actorId,reason,original.id)
+      check(update && timestamp(update.voided_at),'FAILED')
+      const saved=readExpense(original.id)
+      check(saved.voidInfo && saved.voidInfo.by.id===actorId &&
+        saved.voidInfo.at===update.voided_at && saved.voidInfo.reason===reason &&
+        isDeepStrictEqual({...saved,voidInfo:null},original) &&
+        postedTotal(original)===expectedTotal,'FAILED')
+      return saved
     })
   }
   function history(filter:ExpenseQuery={}):ExpenseResult<ExpensePage> {
     return transact(Math.max(1,arguments.length),false,()=>readHistory(db,filter))
   }
-  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record,get,history})
+  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record,get,history,voidExpense})
 }
