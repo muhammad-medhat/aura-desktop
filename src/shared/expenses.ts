@@ -1,7 +1,7 @@
 import type { CatalogName, OperationError, OperationResult } from './catalog'
 
 export type ExpenseError = OperationError | 'DUPLICATE_CATEGORY' | 'INVALID_DATE' | 'INVALID_AMOUNT' | 'INVALID_METHOD'
-  | 'INVALID_REASON' | 'ALREADY_VOIDED'
+  | 'INVALID_REASON' | 'ALREADY_VOIDED' | 'AMOUNT_OVERFLOW'
 export type ExpenseResult<T> = OperationResult<T, ExpenseError>
 export type ExpenseCategory = CatalogName & {id:number, active:boolean, createdAt:string}
 export interface ExpenseCategoryFilter {
@@ -67,4 +67,16 @@ export interface ExpensePage {
 export interface VoidExpenseInput {
   id: number
   reason: string
+}
+
+export interface ExpenseTotals {
+  count: number
+  totalMinor: number
+}
+export interface ExpenseSummary extends ExpenseTotals {
+  byDay: readonly (ExpenseTotals & {date:string})[]
+  byMonth: readonly (ExpenseTotals & {month:string})[]
+  byCategory: readonly (ExpenseTotals & {category:ExpenseCategory})[]
+  byEmployee: readonly (ExpenseTotals & {employee:ExpenseEmployee})[]
+  byMethod: readonly (ExpenseTotals & {method:ExpenseMethod})[]
 }

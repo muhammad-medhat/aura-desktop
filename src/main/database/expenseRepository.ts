@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { isProxy } from 'node:util/types'
 import type { PermissionService } from '../services/permissionService'
 import type { CatalogName } from '../../shared/catalog'
-import type { ExpensePage, ExpenseQuery, Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
+import type { ExpenseSummary, ExpenseFilters, ExpenseTotals, ExpenseEmployee, ExpenseMethod,
+  ExpensePage, ExpenseQuery, Expense, ExpenseDraft, ExpenseCategory, ExpenseCategoryFilter, ExpenseError, ExpenseResult,
   VoidExpenseInput, RenameExpenseCategory, SetExpenseCategoryActive } from '../../shared/expenses'
 import { nameKey } from './contactSearch.ts'
 
@@ -114,20 +115,43 @@ const registered = new WeakSet<DatabaseSync>()
 function searchKey(text:string) {
   return nameKey(text).replace(/[٠-٩۰-۹]/g,d=>String(d.charCodeAt(0)&15))
 }
-function readHistory(db:DatabaseSync,input:ExpenseQuery):ExpensePage {
-  fields(input,['search','categoryId','employeeId','method','from','to','status','order','limit','cursor'],true)
-  const {search,categoryId,employeeId,method,from,to,status='posted',order='desc',limit=25,cursor} =
-    Object.assign(Object.create(null) as ExpenseQuery,input)
-  check(positive(limit) && limit<=100 && (order==='asc' || order==='desc'))
-  check(status==='posted' || status==='active' || status==='voided' || status==='all')
+const filterKeys=['search','categoryId','employeeId','method','from','to']
+function expenseConditions(db:DatabaseSync,filter:ExpenseFilters) {
+  const {search,categoryId,employeeId,method,from,to}=filter
   check((from===undefined || businessDate(from)) && (to===undefined || businessDate(to)) &&
     (!from || !to || from<=to),'INVALID_DATE')
   check(method===undefined || method==='cash' || method==='card' || method==='transfer' || method==='wallet','INVALID_METHOD')
   check((categoryId===undefined || positive(categoryId)) && (employeeId===undefined || positive(employeeId)))
   const key=search===undefined ? '' : searchKey(expenseText(search,120))
+  const where:string[]=[],args:(number|string)[]=[]
+  if (categoryId) {where.push('e.category_id=?');args.push(categoryId)}
+  if (employeeId) {where.push('e.user_id=?');args.push(employeeId)}
+  if (method) {where.push('e.method=?');args.push(method)}
+  if (from) {where.push('e.expense_date>=?');args.push(from)}
+  if (to) {where.push('e.expense_date<=?');args.push(to)}
+  if (key) {
+    if (!registered.has(db)) {
+      db.function('expense_search',{directOnly:true,deterministic:true},
+        v=>typeof v==='string'?searchKey(v):'')
+      registered.add(db)
+    }
+    const columns=['e.description','e.reference','c.name_ar','c.name_en','u.display_name',
+      'v.display_name','e.void_reason']
+    where.push('('+columns.map(c=>'instr(expense_search('+c+'),?)>0').join(' OR ')+')')
+    args.push(...columns.map(()=>key))
+  }
+  return {where,args,key}
+}
+
+function readHistory(db:DatabaseSync,input:ExpenseQuery):ExpensePage {
+  fields(input,[...filterKeys,'status','order','limit','cursor'],true)
+  const {search,categoryId,employeeId,method,from,to,status='posted',order='desc',limit=25,cursor} =
+    Object.assign(Object.create(null) as ExpenseQuery,input)
+  check(positive(limit) && limit<=100 && (order==='asc' || order==='desc'))
+  check(status==='posted' || status==='active' || status==='voided' || status==='all')
+  const {where,args,key}=expenseConditions(db,{search,categoryId,employeeId,method,from,to})
   const state=status==='active'?'posted':status
   const scope=JSON.stringify(['expenses',key,categoryId,employeeId,method,from,to,state,order])
-  const where:string[]=[],args:(number|string)[]=[]
   // Freeze the upper ID on page one so newly backdated expenses cannot slip into a later page.
   let maxId:number
   if (cursor!==undefined) {
@@ -146,22 +170,6 @@ function readHistory(db:DatabaseSync,input:ExpenseQuery):ExpensePage {
   where.push('e.id<=?')
   args.push(maxId)
   if (state!=='all') where.push(state==='posted'?'e.voided_at IS NULL':'e.voided_at IS NOT NULL')
-  if (categoryId) {where.push('e.category_id=?');args.push(categoryId)}
-  if (employeeId) {where.push('e.user_id=?');args.push(employeeId)}
-  if (method) {where.push('e.method=?');args.push(method)}
-  if (from) {where.push('e.expense_date>=?');args.push(from)}
-  if (to) {where.push('e.expense_date<=?');args.push(to)}
-  if (key) {
-    if (!registered.has(db)) {
-      db.function('expense_search',{directOnly:true,deterministic:true},
-        v=>typeof v==='string'?searchKey(v):'')
-      registered.add(db)
-    }
-    const columns=['e.description','e.reference','c.name_ar','c.name_en','u.display_name',
-      'v.display_name','e.void_reason']
-    where.push('('+columns.map(c=>'instr(expense_search('+c+'),?)>0').join(' OR ')+')')
-    args.push(...columns.map(()=>key))
-  }
   const direction=order==='desc'?'DESC':'ASC'
   const sql=expenseSelect+' WHERE '+where.join(' AND ')+
     ' ORDER BY e.expense_date '+direction+',e.id '+direction+' LIMIT ?'
@@ -170,6 +178,71 @@ function readHistory(db:DatabaseSync,input:ExpenseQuery):ExpensePage {
   const items=rows.slice(0,limit).map(decodeExpense)
   const last=items[items.length-1]
   return {items,more,nextCursor:more?{date:last.expenseDate,id:last.id,maxId,scope}:null}
+}
+
+function readSummary(db:DatabaseSync,input:ExpenseFilters):ExpenseSummary {
+  fields(input,filterKeys,true)
+  const filter=Object.assign(Object.create(null) as ExpenseFilters,input)
+  const {where,args}=expenseConditions(db,filter)
+  const sql=expenseSelect+' WHERE '+['e.voided_at IS NULL',...where].join(' AND ')
+  const days=new Map<string,ExpenseTotals & {date:string}>()
+  const months=new Map<string,ExpenseTotals & {month:string}>()
+  const categories=new Map<number,ExpenseTotals & {category:ExpenseCategory}>()
+  const employees=new Map<number,ExpenseTotals & {employee:ExpenseEmployee}>()
+  const methods=new Map<string,ExpenseTotals & {method:ExpenseMethod}>()
+  // Only these filters have equivalents in the independent daily view.
+  const reconcileView=filter.employeeId===undefined && filter.search===undefined
+  const daily=new Map<string,number>()
+  let count=0, total=0n
+
+  function add<K,T extends object>(map:Map<K,T & ExpenseTotals>,key:K,label:T,value:number) {
+    const group=map.get(key) ?? {...label,count:0,totalMinor:0}
+    group.count++
+    group.totalMinor+=value
+    map.set(key,group)
+  }
+  for (const row of db.prepare(sql).iterate(...args)) {
+    const e=decodeExpense(row)
+    check(e.voidInfo===null,'FAILED')
+    const {expenseDate:date,amountMinor:value,category,recordedBy:employee,method}=e
+    const month=date.slice(0,7)
+    total+=BigInt(value)
+    // All values are positive, so each subgroup fits if the running total fits.
+    check(total<=BigInt(Number.MAX_SAFE_INTEGER),'AMOUNT_OVERFLOW')
+    count++
+    add(days,date,{date},value)
+    add(months,month,{month},value)
+    add(categories,category.id,{category},value)
+    add(employees,employee.id,{employee},value)
+    add(methods,method,{method},value)
+    if (reconcileView) {
+      const key=date+'/'+category.id+'/'+method
+      daily.set(key,(daily.get(key)??0)+value)
+    }
+  }
+
+  if (reconcileView) {
+    const query='SELECT * FROM expense_daily_totals e'+(where.length?' WHERE '+where.join(' AND '):'')
+    for (const row of db.prepare(query).iterate(...args)) {
+      const key=row.expense_date+'/'+row.category_id+'/'+row.method
+      check(positive(row.total_minor) && daily.get(key)===row.total_minor,'FAILED')
+      daily.delete(key)
+    }
+    check(!daily.size,'FAILED')
+  }
+
+  function verified<K extends string|number,T extends ExpenseTotals>(groups:Map<K,T>):T[] {
+    let n=0,sum=0n
+    for (const g of groups.values()) {
+      check(positive(g.count) && positive(g.totalMinor),'FAILED')
+      n+=g.count
+      sum+=BigInt(g.totalMinor)
+    }
+    check(n===count && sum===total,'FAILED')
+    return [...groups.keys()].sort((a,b)=>a<b?-1:a>b?1:0).map(k=>groups.get(k)!)
+  }
+  return {count,totalMinor:Number(total),byDay:verified(days),byMonth:verified(months),
+    byEmployee:verified(employees),byCategory:verified(categories),byMethod:verified(methods)}
 }
 
 export function createExpenseRepository(db:DatabaseSync, permissions:Pick<PermissionService,'requirePermission'>) {
@@ -368,5 +441,8 @@ export function createExpenseRepository(db:DatabaseSync, permissions:Pick<Permis
   function history(filter:ExpenseQuery={}):ExpenseResult<ExpensePage> {
     return transact(Math.max(1,arguments.length),false,()=>readHistory(db,filter))
   }
-  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record,get,history,voidExpense})
+  function summarize(filter:ExpenseFilters={}):ExpenseResult<ExpenseSummary> {
+    return transact(Math.max(1,arguments.length),false,()=>readSummary(db,filter))
+  }
+  return Object.freeze({listCategories,getCategory,createCategory,renameCategory,setCategoryActive,record,get,history,voidExpense,summarize})
 }
